@@ -1,0 +1,13 @@
+build/
+*.o
+*.a
+*.so
+.cache/
+compile_commands.json
+gpucore.*
+*.log
+*.pid
+api.key
+bench/*.json
+__pycache__/
+*.pyc

@@ -1,0 +1,259 @@
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "qwen4/config.hpp"
+#include "qwen4/engine.hpp"
+#include "qwen4/gguf.hpp"
+#include "qwen4/hip_utils.hpp"
+#include "qwen4/model.hpp"
+#include "qwen4/server.hpp"
+#include "qwen4/tokenizer.hpp"
+
+using namespace qwen4;
+
+namespace {
+
+void print_usage(const char * prog) {
+    std::fprintf(stderr,
+        "Usage:\n"
+        "  %s --probe <model.gguf>\n"
+        "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
+        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--no-graphs]\n"
+        "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
+        "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n",
+        prog, prog, prog);
+}
+
+std::string read_key_file(const std::string & path) {
+    std::ifstream ifs(path);
+    std::string line;
+    if (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+            line.pop_back();
+        }
+    }
+    return line;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    bool        probe_only   = false;
+    bool        serve_mode   = false;
+    bool        chat_mode    = false;
+    bool        no_think     = false;
+    bool        use_graphs   = true;
+    std::string model_path;
+    std::string prompt       = "Hello! Tell me a short fact about GPUs.";
+    int32_t     max_tokens   = 128;
+    int32_t     max_ctx      = 131072;
+    int32_t     bench_pos    = 0;
+    int32_t     bench_pp     = 0;
+    int32_t     exp_split       = 256;
+    int32_t     host_moe_layers = 0;
+    int32_t     mtp_depth       = 2;
+    float       temperature  = 0.0f;
+    std::string host         = "0.0.0.0";
+    int         port         = 8080;
+    std::string api_key_file;
+    std::string ple_bf16_path;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--probe") {
+            probe_only = true;
+        } else if (a == "--serve") {
+            serve_mode = true;
+        } else if (a == "--chat") {
+            chat_mode = true;
+        } else if (a == "--no-think") {
+            no_think = true;
+        } else if (a == "--no-graphs") {
+            use_graphs = false;
+        } else if (a == "--prompt" && i + 1 < argc) {
+            prompt = argv[++i];
+        } else if (a == "--prompt-file" && i + 1 < argc) {
+            std::ifstream ifs(argv[++i]);
+            prompt.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        } else if (a == "--gen" && i + 1 < argc) {
+            max_tokens = std::atoi(argv[++i]);
+        } else if (a == "--temp" && i + 1 < argc) {
+            temperature = std::atof(argv[++i]);
+        } else if (a == "--ctx" && i + 1 < argc) {
+            max_ctx = std::atoi(argv[++i]);
+        } else if (a == "--bench-pos" && i + 1 < argc) {
+            bench_pos = std::atoi(argv[++i]);
+        } else if (a == "--bench-pp" && i + 1 < argc) {
+            bench_pp = std::atoi(argv[++i]);
+        } else if (a == "--exp-split" && i + 1 < argc) {
+            exp_split = std::atoi(argv[++i]);
+        } else if (a == "--host-moe-layers" && i + 1 < argc) {
+            host_moe_layers = std::atoi(argv[++i]);
+        } else if (a == "--split-layer" && i + 1 < argc) {
+            ++i; // legacy option ignored under BIA-TP
+        } else if (a == "--mtp" && i + 1 < argc) {
+            mtp_depth = std::atoi(argv[++i]);
+        } else if (a == "--host" && i + 1 < argc) {
+            host = argv[++i];
+        } else if (a == "--port" && i + 1 < argc) {
+            port = std::atoi(argv[++i]);
+        } else if (a == "--api-key-file" && i + 1 < argc) {
+            api_key_file = argv[++i];
+        } else if (a == "--ple-bf16" && i + 1 < argc) {
+            ple_bf16_path = argv[++i];
+        } else if (a == "-h" || a == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (model_path.empty() && a[0] != '-') {
+            model_path = a;
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
+            return 1;
+        }
+    }
+
+    if (probe_only) {
+        run_dual_gpu_probe();
+        if (!model_path.empty()) {
+            GgufFile gguf;
+            if (!gguf.open(model_path)) return 1;
+            std::printf("GGUF v%u: %zu shards, %zu tensors, total %.2f GiB\n",
+                        gguf.version(), gguf.num_shards(), gguf.tensors().size(),
+                        static_cast<double>(gguf.total_file_size()) / (1024.0 * 1024.0 * 1024.0));
+            std::printf("  arch=%s, blocks=%u, experts=%u (used=%u), hc=%u, ple_layers=%zu\n",
+                        gguf.get_str("general.architecture").c_str(),
+                        gguf.get_u32("qwen4exp.block_count"),
+                        gguf.get_u32("qwen4exp.expert_count"),
+                        gguf.get_u32("qwen4exp.expert_used_count"),
+                        gguf.get_u32("qwen4exp.hyper_connection.count"),
+                        gguf.get_i32_array("qwen4exp.ple.layers").size());
+        }
+        return 0;
+    }
+
+    if (model_path.empty()) {
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    GgufFile gguf;
+    if (!gguf.open(model_path)) {
+        std::fprintf(stderr, "Failed to open GGUF: %s\n", model_path.c_str());
+        return 1;
+    }
+
+    Tokenizer tok;
+    if (!tok.load(gguf)) {
+        std::fprintf(stderr, "Failed to load tokenizer from GGUF\n");
+        return 1;
+    }
+
+    SplitPlan plan;
+    plan.exp_ffn[0]      = exp_split;
+    plan.exp_ffn[1]      = ModelConfig::kExpertFFN - exp_split;
+    plan.host_moe_layers = host_moe_layers;
+    plan.load_mtp        = (mtp_depth > 0 || serve_mode);
+
+    ModelWeights weights;
+    if (!weights.load(gguf, plan)) {
+        std::fprintf(stderr, "Failed to load model weights\n");
+        return 1;
+    }
+    if (!ple_bf16_path.empty() && !weights.override_ple_bf16(ple_bf16_path)) {
+        return 1;
+    }
+
+    Engine engine;
+    if (!engine.init(weights, max_ctx, use_graphs)) {
+        std::fprintf(stderr, "Failed to init engine\n");
+        return 1;
+    }
+
+    if (serve_mode) {
+        ServerConfig scfg;
+        scfg.host       = host;
+        scfg.port       = port;
+        scfg.mtp_depth  = mtp_depth;
+        if (!api_key_file.empty()) {
+            scfg.api_key = read_key_file(api_key_file);
+        }
+        return run_http_server(engine, tok, scfg);
+    }
+
+    if (bench_pp > 0) {
+        engine.profile_prefill_chunk(bench_pp);
+        return 0;
+    }
+
+    if (bench_pos > 0) {
+        engine.prepare_bench_context(bench_pos);
+        // Warmup 2 decode steps, then time `max_tokens` decode steps at `bench_pos`
+        int32_t tok = 100;
+        tok = engine.decode_step(tok);
+        tok = engine.decode_step(tok);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < max_tokens; ++i) {
+            tok = engine.decode_step(tok);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::fprintf(stderr, "[bench-pos=%d] gen=%d: %.2f ms (%.2f ms/tok, %.2f tok/s)\n",
+                     bench_pos, max_tokens, ms, ms / max_tokens, max_tokens * 1000.0 / ms);
+        engine.profile_decode_step();
+        return 0;
+    }
+
+    std::string text = prompt;
+    if (chat_mode) {
+        ChatMessage um;
+        um.role    = "user";
+        um.content = prompt;
+        text = tok.format_chat({ um }, true, !no_think);
+    }
+    auto prompt_ids = tok.encode(text, true);
+    std::fprintf(stderr, "Prompt tokens: %zu\n", prompt_ids.size());
+
+    SamplingParams sp;
+    sp.temperature = temperature;
+    sp.max_tokens  = max_tokens;
+    sp.mtp_depth   = mtp_depth;
+
+    GenStats stats{};
+    engine.generate(
+        prompt_ids, sp,
+        [&](int32_t id) { return tok.is_stop_token(id); },
+        [&](int32_t id) {
+            std::string piece = tok.decode_token(id, false);
+            std::fwrite(piece.data(), 1, piece.size(), stdout);
+            std::fflush(stdout);
+            return true;
+        },
+        &stats);
+
+    std::printf("\n");
+    const double pp_tps  = stats.prefill_ms > 0 ? (stats.prompt_tokens * 1000.0 / stats.prefill_ms) : 0.0;
+    const double dec_tps = stats.decode_ms > 0 ? ((stats.gen_tokens - 1) * 1000.0 / stats.decode_ms) : 0.0;
+    const double ms_tok  = (stats.gen_tokens > 1) ? (stats.decode_ms / (stats.gen_tokens - 1)) : 0.0;
+    std::fprintf(stderr,
+        "[stats] prompt=%d (%.2f ms, %.2f tok/s) | gen=%d (%.2f ms, %.2f ms/tok, %.2f tok/s)",
+        stats.prompt_tokens, stats.prefill_ms, pp_tps,
+        stats.gen_tokens, stats.decode_ms, ms_tok, dec_tps);
+    if (stats.mtp_steps > 0) {
+        const double acc = stats.mtp_drafted > 0 ? (100.0 * stats.mtp_accepted / stats.mtp_drafted) : 0.0;
+        std::fprintf(stderr, " | mtp: steps=%d drafted=%d accepted=%d (%.1f%%)",
+                     stats.mtp_steps, stats.mtp_drafted, stats.mtp_accepted, acc);
+    }
+    std::fprintf(stderr, "\n");
+    return 0;
+}
