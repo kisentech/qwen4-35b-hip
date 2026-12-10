@@ -14,6 +14,7 @@
 #include "qwen4/model.hpp"
 #include "qwen4/server.hpp"
 #include "qwen4/tokenizer.hpp"
+#include "qwen4/wtile.hpp"
 
 using namespace qwen4;
 
@@ -22,23 +23,34 @@ namespace {
 void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage:\n"
+        "  %s --self-test\n"
         "  %s --probe <model.gguf>\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
         "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--no-graphs]\n"
         "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
-        "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n",
-        prog, prog, prog);
+        "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n"
+        "                  (default --host: 127.0.0.1)\n",
+        prog, prog, prog, prog);
 }
 
-std::string read_key_file(const std::string & path) {
+bool read_key_file(const std::string & path, std::string & out_key) {
     std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        std::fprintf(stderr, "Error: failed to open --api-key-file: %s\n", path.c_str());
+        return false;
+    }
     std::string line;
     if (std::getline(ifs, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
             line.pop_back();
         }
     }
-    return line;
+    if (line.empty()) {
+        std::fprintf(stderr, "Error: --api-key-file is empty: %s\n", path.c_str());
+        return false;
+    }
+    out_key = std::move(line);
+    return true;
 }
 
 } // namespace
@@ -49,6 +61,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    bool        self_test    = false;
     bool        probe_only   = false;
     bool        serve_mode   = false;
     bool        chat_mode    = false;
@@ -64,14 +77,16 @@ int main(int argc, char ** argv) {
     int32_t     host_moe_layers = 0;
     int32_t     mtp_depth       = 2;
     float       temperature  = 0.0f;
-    std::string host         = "0.0.0.0";
+    std::string host         = "127.0.0.1";
     int         port         = 8080;
     std::string api_key_file;
     std::string ple_bf16_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--probe") {
+        if (a == "--self-test") {
+            self_test = true;
+        } else if (a == "--probe") {
             probe_only = true;
         } else if (a == "--serve") {
             serve_mode = true;
@@ -123,6 +138,10 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (self_test) {
+        return run_wtile_self_test() ? 0 : 1;
+    }
+
     if (probe_only) {
         run_dual_gpu_probe();
         if (!model_path.empty()) {
@@ -144,6 +163,23 @@ int main(int argc, char ** argv) {
 
     if (model_path.empty()) {
         print_usage(argv[0]);
+        return 1;
+    }
+
+    std::string loaded_api_key;
+    if (serve_mode && !api_key_file.empty()) {
+        if (!read_key_file(api_key_file, loaded_api_key)) {
+            return 1;
+        }
+    }
+
+    int dev_count = 0;
+    hipError_t dev_err = hipGetDeviceCount(&dev_count);
+    if (dev_err != hipSuccess || dev_count < 2) {
+        std::fprintf(stderr,
+            "Error: qwen4-35b-hip requires 2 HIP GPUs (found %d, hipError=%s).\n"
+            "This engine implements a fixed 2-GPU BIA-TP split (Device 0 + Device 1).\n",
+            dev_count, hipGetErrorString(dev_err));
         return 1;
     }
 
@@ -185,9 +221,7 @@ int main(int argc, char ** argv) {
         scfg.host       = host;
         scfg.port       = port;
         scfg.mtp_depth  = mtp_depth;
-        if (!api_key_file.empty()) {
-            scfg.api_key = read_key_file(api_key_file);
-        }
+        scfg.api_key    = loaded_api_key;
         return run_http_server(engine, tok, scfg);
     }
 

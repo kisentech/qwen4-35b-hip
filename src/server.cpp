@@ -4,10 +4,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -467,6 +469,22 @@ void send_sse_headers(int fd) {
     send_all(fd, hdr, std::strlen(hdr));
 }
 
+constexpr size_t kMaxHttpHeaderBytes   = 64 * 1024;
+constexpr size_t kMaxHttpBodyBytes     = 64 * 1024 * 1024; // 64 MiB
+constexpr int    kClientRecvTimeoutSec = 30;
+constexpr int    kClientSendTimeoutSec = 60;
+
+bool parse_size_strict(const std::string & raw, int base, size_t & out) {
+    const std::string s = trim_ws(raw);
+    if (s.empty() || s[0] == '-' || s[0] == '+') return false;
+    errno = 0;
+    char * end = nullptr;
+    unsigned long long val = std::strtoull(s.c_str(), &end, base);
+    if (errno == ERANGE || end == s.c_str() || *end != '\0') return false;
+    out = static_cast<size_t>(val);
+    return true;
+}
+
 bool decode_chunked_body(int fd, std::string & buf, std::string & out) {
     out.clear();
     char tmp[4096];
@@ -474,6 +492,7 @@ bool decode_chunked_body(int fd, std::string & buf, std::string & out) {
 
     auto ensure = [&](size_t need) -> bool {
         while (buf.size() - pos < need) {
+            if (out.size() + (buf.size() - pos) > kMaxHttpBodyBytes + 8192) return false;
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
             if (n <= 0) return false;
             buf.append(tmp, static_cast<size_t>(n));
@@ -484,6 +503,7 @@ bool decode_chunked_body(int fd, std::string & buf, std::string & out) {
     while (true) {
         size_t crlf = std::string::npos;
         while ((crlf = buf.find("\r\n", pos)) == std::string::npos) {
+            if (buf.size() - pos > 1024) return false;
             ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
             if (n <= 0) return false;
             buf.append(tmp, static_cast<size_t>(n));
@@ -491,10 +511,14 @@ bool decode_chunked_body(int fd, std::string & buf, std::string & out) {
         std::string size_line = buf.substr(pos, crlf - pos);
         size_t semi = size_line.find(';');
         if (semi != std::string::npos) size_line.resize(semi);
-        size_t chunk_len = std::strtoull(size_line.c_str(), nullptr, 16);
+        size_t chunk_len = 0;
+        if (!parse_size_strict(size_line, 16, chunk_len)) return false;
         pos = crlf + 2;
         if (chunk_len == 0) {
             return true;
+        }
+        if (chunk_len > kMaxHttpBodyBytes || out.size() > kMaxHttpBodyBytes - chunk_len) {
+            return false;
         }
         if (!ensure(chunk_len + 2)) return false;
         out.append(buf, pos, chunk_len);
@@ -516,7 +540,7 @@ bool read_http_request(int fd, std::string & method, std::string & path,
         if (n <= 0) return false;
         raw.append(buf, static_cast<size_t>(n));
         hdr_end = raw.find("\r\n\r\n");
-        if (raw.size() > 64 * 1024 && hdr_end == std::string::npos) return false;
+        if (raw.size() > kMaxHttpHeaderBytes && hdr_end == std::string::npos) return false;
     }
 
     const std::string header = raw.substr(0, hdr_end);
@@ -544,7 +568,9 @@ bool read_http_request(int fd, std::string & method, std::string & path,
             while (vs < v.size() && (v[vs] == ' ' || v[vs] == '\t')) ++vs;
             v = v.substr(vs);
             if (k == "content-length") {
-                content_len = std::strtoull(v.c_str(), nullptr, 10);
+                if (!parse_size_strict(v, 10, content_len) || content_len > kMaxHttpBodyBytes) {
+                    return false;
+                }
             } else if (k == "authorization") {
                 auth_hdr = v;
             } else if (k == "transfer-encoding") {
@@ -572,9 +598,13 @@ bool read_http_request(int fd, std::string & method, std::string & path,
         body = std::move(decoded);
     } else {
         while (body.size() < content_len) {
-            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
+            const size_t want = std::min(sizeof(buf), content_len - body.size());
+            ssize_t n = ::recv(fd, buf, want, 0);
+            if (n <= 0) return false;
             body.append(buf, static_cast<size_t>(n));
+        }
+        if (body.size() > content_len) {
+            body.resize(content_len);
         }
     }
     return true;
@@ -623,6 +653,11 @@ int run_http_server(Engine & engine, const Tokenizer & tokenizer, const ServerCo
     while (true) {
         int cli = ::accept(srv, nullptr, nullptr);
         if (cli < 0) continue;
+
+        timeval rcv_tv { kClientRecvTimeoutSec, 0 };
+        timeval snd_tv { kClientSendTimeoutSec, 0 };
+        setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+        setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
         std::string method, path, auth, body;
         if (!read_http_request(cli, method, path, auth, body)) {
