@@ -2,7 +2,18 @@
 
 > [English README is available here (README.md)](README.md)
 
-**Qwen4-35B-A3B**と私のローカルLLMサーバに特化した推論エンジン。
+**Qwen4-35B-A3B** と異種デュアル GPU ローカル LLM サーバに特化した推論エンジン。
+
+> **位置づけと制約**: 本リポジトリは、特定の異種 2 枚構成（`RX 7800 XT` + `RX 9060 XT`）と特定モデル（`qwen4exp`: 40 層・256 experts・HC 4・PLE layer 1）を対象とした**研究・参照実装**です。2 GPU 分割（`include/qwen4/config.hpp` の `SplitPlan`）およびモデル定数がハードコードされているため、単一 GPU や他のハードウェア・モデル構成ではそのまま動作しません。
+
+---
+
+## アーキテクチャ概要（なぜ約 2 倍速いのか）
+
+- **RDNA3/4 Wave32 専用の 16×32 重みタイル再パック（`include/qwen4/wtile.hpp`）**: GGUF の `Q8_0` / `Q6_K` / `Q5_K` 重みを Wave32 レーン配置に合わせた `16×32` タイル（`WTileQ8` / `WTileQ6` / `WTileQ5`）へ再パックし、K 方向の完全コアレス読み込みと逆量子化オーバーヘッド削減を実現。
+- **帯域比に応じた非対称テンソル並列 BIA-TP（`include/qwen4/config.hpp`）**: レイヤー分割で片方の GPU が待機するのを避け、SSM ヘッド（`10:6`）・語彙行（`158976:89344`）・MoE Expert FFN を 2 枚の GPU の帯域比に応じて分割し並列実行。
+- **コヒーレントマップドホストメモリによる AllReduce / Broadcast**: `hipHostMallocMapped | hipHostMallocCoherent` のリングバッファと軽量フラグにより、異種 RDNA3/4 + PCIe Gen3 x4 環境でも PCIe P2P / RCCL に依存しない低遅延同期を実装。
+- **静的デュアル GPU HIP Graph と 4 スロット MTP ロールバック**: デコード・MTP ドラフト・キャッチアップの各経路を静的デュアル GPU HIP Graph 化してホスト起動オーバーヘッドを削減し、4 スロットの状態リングで投機デコード（MTP）の検証・ロールバックを高速化。
 
 ---
 
@@ -22,21 +33,23 @@
 
 ## 推論速度（llama.cppとの比較）
 
+> **比較の前提**: `llama.cpp` 側は、異種 RDNA3/4 + PCIe Gen3 x4 環境で安定動作する汎用ベースラインとして `-sm layer`（レイヤー分割＝片方 GPU が待機）および `GGML_CUDA_DISABLE_GRAPHS=1` で測定しています。一方、`qwen4-35b-hip` はこの制約に特化した非対称テンソル並列（BIA-TP）＋静的デュアル GPU HIP Graph を採用しています。約 2 倍の高速化は同一並列方式でのカーネル単体比較ではなく、「汎用レイヤー分割ベースラインに対し、専用エンジンで BIA-TP + HIP Graph を組むとここまで伸びる」というエンドツーエンドの実測値です。
+
 ### ベンチマークツール
 
-[独自ツール](bench/compare_speed.py) 
+[独自ツール](bench/compare_speed.py)
 
 ### サーバ起動フラグ
 
 **qwen4-35b-hip**:
 ```sh
-# UD-Q5_K_XL(全層VRAM常駐）
+# UD-Q5_K_XL（全層 VRAM 常駐）
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host 0.0.0.0 --port 8080
+  --ctx 131072 --mtp 2 --host 127.0.0.1 --port 8080
 
-# UD-Q6_K_XL（RAM MoEオフロード）
+# UD-Q6_K_XL（RAM MoE オフロード）
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host-moe-layers 4 --host 0.0.0.0 --port 8080
+  --ctx 131072 --mtp 2 --host-moe-layers 4 --host 127.0.0.1 --port 8080
 ```
 **llama.cpp CMakeビルド設定**:
 ```sh
@@ -111,6 +124,9 @@ cmake --build build -j $(nproc)
 ## 使い方
 
 ```sh
+# 0. WTileQ8 / WTileQ6 / WTileQ5 再パック等価性の CPU セルフテスト
+./build/qwen4-35b-hip --self-test
+
 # 1. GPU プローブ & 分割 GGUF 確認
 ./build/qwen4-35b-hip --probe /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf
 
@@ -119,25 +135,33 @@ cmake --build build -j $(nproc)
   --chat --no-think --prompt "クイックソートを3行で説明してください。" --gen 128 --temp 0
 
 # 3. OpenAI 互換 HTTP サーバー起動 (/health, /v1/models, /v1/chat/completions, /v1/completions)
+# デフォルトは --host 127.0.0.1（ローカルホスト限定）
 # UD-Q5_K_XL, 全層 VRAM 常駐
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --host 0.0.0.0 --port 8080 --ctx 131072 --mtp 2
+  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2
 
 # UD-Q6_K_XL, 131K コンテキスト維持・4層ホスト RAM MoE オフロード
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  --host 0.0.0.0 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
+  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
 # 必要に応じて --api-key-file api.key を指定
 ```
 
-### ベンチマークの再現
+> **サーバ運用・セキュリティ上の注意**: `src/server.cpp` は TLS 非対応のシングルスレッド逐次処理 HTTP サーバです（`Access-Control-Allow-Origin: *`、受信タイムアウト 30 秒、リクエストボディ上限 64 MiB）。通常はデフォルトの `--host 127.0.0.1` のまま利用し、`--host 0.0.0.0` を指定する場合は信頼できる LAN / VPN または TLS 終端リバースプロキシ配下に限定し、`--api-key-file` と併用してください。
+
+### ベンチマーク・品質検証の再現
 
 ```sh
+# WTile 逆量子化セルフテスト（Q8_0 / Q6_K / Q5_K と生 GGUF 参照実装の比較、CPU のみで実行可）
+./build/qwen4-35b-hip --self-test
+
 # 速度ベンチマーク（qwen4-35b-hip / llama-server 共通）
 python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url http://127.0.0.1:8080
 
-# 品質ベンチマーク（Greedy / 50K NIAH / Tool Call / Python コーディング20問）
+# 品質ベンチマーク（Greedy / 50K NIAH / Tool Call / Python コーディング20問・サブプロセス実行）
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
 ```
+
+> **品質検証についての補足**: `--self-test` で独自リパック（`WTileQ8` / `WTileQ6` / `WTileQ5`）の逆量子化精度を検証でき、`bench/compare_quality.py` でエンドツーエンドの応答品質を確認できます（コーディング 20 問は 5 秒タイムアウト付きの子サブプロセスで実行しますが、完全な OS サンドボックスではありません）。なお、`llama.cpp` との Perplexity（PPL）比較や logit 誤差の実測値は今後追記予定です。
 
 ---
 

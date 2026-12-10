@@ -9,7 +9,7 @@
 namespace qwen4 {
 
 struct ServerConfig {
-    std::string host       = "0.0.0.0";
+    std::string host       = "127.0.0.1";
     int         port       = 8080;
     std::string api_key;
     std::string model_name = "Qwen4-35B-A3B";
