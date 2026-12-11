@@ -18,4 +18,7 @@ struct ServerConfig {
 
 int run_http_server(Engine & engine, const Tokenizer & tokenizer, const ServerConfig & cfg);
 
+// Self-test for ID-level chat encoding and ID-level output parsing (no GPU required).
+bool run_chat_codec_self_test(const Tokenizer & tokenizer);
+
 } // namespace qwen4

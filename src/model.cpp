@@ -79,6 +79,21 @@ void dequantize_row_q8_0_to_bf16(const block_q8_0 * blocks, uint16_t * dst, int6
     }
 }
 
+void dequantize_row_q4_0_to_bf16(const block_q4_0 * blocks, uint16_t * dst, int64_t k) {
+    const int64_t nb = k / QK4_0;
+    for (int64_t i = 0; i < nb; ++i) {
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, &blocks[i].d, sizeof(d_bits));
+        const float d = fp16_to_fp32(d_bits);
+        for (int j = 0; j < QK4_0 / 2; ++j) {
+            const int32_t x0 = static_cast<int32_t>(blocks[i].qs[j] & 0x0Fu) - 8;
+            const int32_t x1 = static_cast<int32_t>(blocks[i].qs[j] >> 4) - 8;
+            dst[i * QK4_0 + j]             = f32_to_bf16(static_cast<float>(x0) * d);
+            dst[i * QK4_0 + j + QK4_0 / 2] = f32_to_bf16(static_cast<float>(x1) * d);
+        }
+    }
+}
+
 inline size_t align_up(size_t v, size_t a = 256) {
     return (v + a - 1) & ~(a - 1);
 }
@@ -159,9 +174,11 @@ struct ArenaBuilder {
         const int32_t n_ct       = cols / kWTileCols;
         const int32_t super_cols = (cols + QK_K - 1) / QK_K;
         size_t tile_sz = 0, scale_sz = 0;
-        if (type == GgmlType::Q8_0)      { tile_sz = sizeof(WTileQ8); scale_sz = 0; }
-        else if (type == GgmlType::Q6_K) { tile_sz = sizeof(WTileQ6); scale_sz = sizeof(__half); }
-        else if (type == GgmlType::Q5_K) { tile_sz = sizeof(WTileQ5); scale_sz = sizeof(__half2); }
+        if (type == GgmlType::Q8_0)      { tile_sz = sizeof(WTileQ8);   scale_sz = 0; }
+        else if (type == GgmlType::Q6_K) { tile_sz = sizeof(WTileQ6);   scale_sz = sizeof(__half); }
+        else if (type == GgmlType::Q5_K) { tile_sz = sizeof(WTileQ5);   scale_sz = sizeof(__half2); }
+        else if (type == GgmlType::Q4_K) { tile_sz = sizeof(WTileQ4K);  scale_sz = sizeof(__half2); }
+        else if (type == GgmlType::Q4_0) { tile_sz = sizeof(WTileQ4_0); scale_sz = 0; }
         const size_t tbytes = static_cast<size_t>(n_rt) * n_ct * tile_sz * depth;
         const size_t sbytes = static_cast<size_t>(rows_pad) * super_cols * scale_sz * depth;
         alloc(tbytes, 256);
@@ -325,6 +342,8 @@ void PleHostTable::gather_bf16(const int32_t * history, int32_t start_pos, int32
                     std::memcpy(dst, ptr, static_cast<size_t>(head_dim) * sizeof(uint16_t));
                 } else if (type == GgmlType::Q8_0) {
                     dequantize_row_q8_0_to_bf16(reinterpret_cast<const block_q8_0 *>(ptr), dst, head_dim);
+                } else if (type == GgmlType::Q4_0) {
+                    dequantize_row_q4_0_to_bf16(reinterpret_cast<const block_q4_0 *>(ptr), dst, head_dim);
                 } else {
                     dequantize_row_q5_1_to_bf16(reinterpret_cast<const block_q5_1 *>(ptr), dst, head_dim);
                 }
@@ -357,6 +376,8 @@ void PleHostTable::gather_bf16(const int32_t * history, int32_t start_pos, int32
                 std::memcpy(dst, row_buf, static_cast<size_t>(head_dim) * sizeof(uint16_t));
             } else if (type == GgmlType::Q8_0) {
                 dequantize_row_q8_0_to_bf16(reinterpret_cast<const block_q8_0 *>(row_buf), dst, head_dim);
+            } else if (type == GgmlType::Q4_0) {
+                dequantize_row_q4_0_to_bf16(reinterpret_cast<const block_q4_0 *>(row_buf), dst, head_dim);
             } else {
                 dequantize_row_q5_1_to_bf16(reinterpret_cast<const block_q5_1 *>(row_buf), dst, head_dim);
             }

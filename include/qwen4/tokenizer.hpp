@@ -47,9 +47,20 @@ public:
                             bool add_generation_prompt = true,
                             bool enable_thinking = true) const;
 
+    std::vector<int32_t> encode_chat(const std::vector<ChatMessage> & messages,
+                                     const ChatTemplateOptions & opts) const;
+
+    std::vector<int32_t> encode_chat(const std::vector<ChatMessage> & messages,
+                                     bool add_generation_prompt = true,
+                                     bool enable_thinking = true) const;
+
     int32_t eos_id() const { return eos_id_; }
     int32_t im_end_id() const { return im_end_id_; }
     int32_t im_start_id() const { return im_start_id_; }
+    int32_t think_start_id() const { return think_start_id_; }
+    int32_t think_end_id() const { return think_end_id_; }
+    int32_t tool_call_start_id() const { return tool_call_start_id_; }
+    int32_t tool_call_end_id() const { return tool_call_end_id_; }
     bool    is_stop_token(int32_t id) const { return id == eos_id_ || id == im_end_id_ || id == endoftext_id_; }
 
 private:
@@ -64,11 +75,15 @@ private:
     std::string byte_to_unicode_[256];
     std::unordered_map<std::string, uint8_t> unicode_to_byte_;
 
-    int32_t eos_id_        = 248046;
-    int32_t endoftext_id_  = 248044;
-    int32_t im_start_id_   = -1;
-    int32_t im_end_id_     = 248046;
-    bool    ignore_merges_ = false;
+    int32_t eos_id_             = 248046;
+    int32_t endoftext_id_       = 248044;
+    int32_t im_start_id_        = -1;
+    int32_t im_end_id_          = 248046;
+    int32_t think_start_id_     = -1;
+    int32_t think_end_id_       = -1;
+    int32_t tool_call_start_id_ = -1;
+    int32_t tool_call_end_id_   = -1;
+    bool    ignore_merges_      = false;
 };
 
 } // namespace qwen4

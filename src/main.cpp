@@ -23,11 +23,13 @@ void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage:\n"
         "  %s --probe <model.gguf>\n"
+        "  %s --test-chat <model.gguf>\n"
+        "  %s --test-wtile\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
         "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--no-graphs]\n"
         "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
         "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n",
-        prog, prog, prog);
+        prog, prog, prog, prog, prog);
 }
 
 std::string read_key_file(const std::string & path) {
@@ -50,6 +52,8 @@ int main(int argc, char ** argv) {
     }
 
     bool        probe_only   = false;
+    bool        test_chat    = false;
+    bool        test_wtile   = false;
     bool        serve_mode   = false;
     bool        chat_mode    = false;
     bool        no_think     = false;
@@ -73,6 +77,10 @@ int main(int argc, char ** argv) {
         std::string a = argv[i];
         if (a == "--probe") {
             probe_only = true;
+        } else if (a == "--test-chat") {
+            test_chat = true;
+        } else if (a == "--test-wtile") {
+            test_wtile = true;
         } else if (a == "--serve") {
             serve_mode = true;
         } else if (a == "--chat") {
@@ -123,6 +131,10 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (test_wtile) {
+        return run_wtile_gpu_self_test() ? 0 : 1;
+    }
+
     if (probe_only) {
         run_dual_gpu_probe();
         if (!model_path.empty()) {
@@ -157,6 +169,10 @@ int main(int argc, char ** argv) {
     if (!tok.load(gguf)) {
         std::fprintf(stderr, "Failed to load tokenizer from GGUF\n");
         return 1;
+    }
+
+    if (test_chat) {
+        return run_chat_codec_self_test(tok) ? 0 : 1;
     }
 
     SplitPlan plan;
@@ -214,14 +230,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    std::string text = prompt;
+    std::vector<int32_t> prompt_ids;
     if (chat_mode) {
         ChatMessage um;
         um.role    = "user";
         um.content = prompt;
-        text = tok.format_chat({ um }, true, !no_think);
+        prompt_ids = tok.encode_chat({ um }, true, !no_think);
+    } else {
+        prompt_ids = tok.encode(prompt, true);
     }
-    auto prompt_ids = tok.encode(text, true);
     std::fprintf(stderr, "Prompt tokens: %zu\n", prompt_ids.size());
 
     SamplingParams sp;
