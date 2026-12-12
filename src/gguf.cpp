@@ -95,8 +95,10 @@ const char * ggml_type_name(GgmlType t) {
     switch (t) {
         case GgmlType::F32:  return "F32";
         case GgmlType::F16:  return "F16";
+        case GgmlType::Q4_0: return "Q4_0";
         case GgmlType::Q5_1: return "Q5_1";
         case GgmlType::Q8_0: return "Q8_0";
+        case GgmlType::Q4_K: return "Q4_K";
         case GgmlType::Q5_K: return "Q5_K";
         case GgmlType::Q6_K: return "Q6_K";
         case GgmlType::BF16: return "BF16";
@@ -109,8 +111,10 @@ size_t ggml_type_block_size(GgmlType t) {
         case GgmlType::F32:  return 1;
         case GgmlType::F16:  return 1;
         case GgmlType::BF16: return 1;
+        case GgmlType::Q4_0: return 32;
         case GgmlType::Q5_1: return 32;
         case GgmlType::Q8_0: return 32;
+        case GgmlType::Q4_K: return 256;
         case GgmlType::Q5_K: return 256;
         case GgmlType::Q6_K: return 256;
     }
@@ -122,8 +126,10 @@ size_t ggml_type_byte_size(GgmlType t) {
         case GgmlType::F32:  return 4;
         case GgmlType::F16:  return 2;
         case GgmlType::BF16: return 2;
+        case GgmlType::Q4_0: return 18;
         case GgmlType::Q5_1: return 24;
         case GgmlType::Q8_0: return 34;
+        case GgmlType::Q4_K: return 144;
         case GgmlType::Q5_K: return 176;
         case GgmlType::Q6_K: return 210;
     }
@@ -356,6 +362,10 @@ bool GgufFile::open(const std::string & path) {
         }
     }
     return true;
+}
+
+bool GgufFile::add_extra_shard(const std::string & path) {
+    return open_shard(path, static_cast<uint32_t>(shards_.size()), false);
 }
 
 const TensorInfo * GgufFile::find_tensor(const std::string & name) const {

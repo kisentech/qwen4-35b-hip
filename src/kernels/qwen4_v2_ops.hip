@@ -123,6 +123,75 @@ __global__ void k_embed_lookup_q8_0(const block_q8_0 * __restrict__ embd,
     }
 }
 
+__global__ void k_embed_lookup_q4_K(const block_q4_K * __restrict__ embd,
+                                    const int32_t * __restrict__ d_tokens,
+                                    const StepParams * __restrict__ d_params,
+                                    int32_t hidden_size,
+                                    float * __restrict__ out_embd,
+                                    float * __restrict__ out_res_hc) {
+    const int b        = blockIdx.x;
+    const int t        = blockIdx.y;
+    const int lane     = threadIdx.x; // 0..31
+    const int n_blocks = hidden_size / QK_K;
+    if (b >= n_blocks) return;
+
+    const int32_t token_id = d_tokens ? d_tokens[t] : d_params->tokens[t];
+    const block_q4_K & blk = embd[static_cast<size_t>(token_id) * n_blocks + b];
+    const float d    = __half2float(blk.d);
+    const float dmin = __half2float(blk.dmin);
+
+    auto write_val = [&](int idx, float val) {
+        if (out_embd) out_embd[static_cast<size_t>(t) * hidden_size + idx] = val;
+        if (out_res_hc) {
+            const size_t base = static_cast<size_t>(t) * (hidden_size * ModelConfig::kHcCount);
+#pragma unroll
+            for (int c = 0; c < ModelConfig::kHcCount; ++c) {
+                out_res_hc[base + static_cast<size_t>(c) * hidden_size + idx] = val;
+            }
+        }
+    };
+
+    for (int j = 0; j < 4; ++j) {
+        uint8_t sc1, m1, sc2, m2;
+        get_scale_min_k4(2 * j + 0, blk.scales, sc1, m1);
+        get_scale_min_k4(2 * j + 1, blk.scales, sc2, m2);
+        const uint8_t ql = blk.qs[j * 32 + lane];
+        const int base = b * QK_K + j * 64;
+        write_val(base + lane +  0, d * sc1 * static_cast<float>(ql & 0xF) - dmin * m1);
+        write_val(base + lane + 32, d * sc2 * static_cast<float>(ql >> 4)  - dmin * m2);
+    }
+}
+
+__global__ void k_embed_lookup_q4_0(const block_q4_0 * __restrict__ embd,
+                                    const int32_t * __restrict__ d_tokens,
+                                    const StepParams * __restrict__ d_params,
+                                    int32_t hidden_size,
+                                    float * __restrict__ out_embd,
+                                    float * __restrict__ out_res_hc) {
+    const int b        = blockIdx.x;
+    const int t        = blockIdx.y;
+    const int lane     = threadIdx.x; // 0..31
+    const int n_blocks = hidden_size / QK4_0;
+    if (b >= n_blocks) return;
+
+    const int32_t token_id = d_tokens ? d_tokens[t] : d_params->tokens[t];
+    const block_q4_0 & blk = embd[static_cast<size_t>(token_id) * n_blocks + b];
+    const float d = __half2float(blk.d);
+    const int q = (lane < 16) ? (static_cast<int>(blk.qs[lane] & 0xF) - 8)
+                              : (static_cast<int>(blk.qs[lane - 16] >> 4) - 8);
+    const float val = d * static_cast<float>(q);
+    const int idx   = b * QK4_0 + lane;
+
+    if (out_embd) out_embd[static_cast<size_t>(t) * hidden_size + idx] = val;
+    if (out_res_hc) {
+        const size_t base = static_cast<size_t>(t) * (hidden_size * ModelConfig::kHcCount);
+#pragma unroll
+        for (int c = 0; c < ModelConfig::kHcCount; ++c) {
+            out_res_hc[base + static_cast<size_t>(c) * hidden_size + idx] = val;
+        }
+    }
+}
+
 __global__ void k_embed_lookup_bf16(const uint16_t * __restrict__ embd,
                                     const int32_t * __restrict__ d_tokens,
                                     const StepParams * __restrict__ d_params,
@@ -2182,6 +2251,14 @@ void launch_embed_lookup(const void * embd_weight, GgmlType embd_type, const int
     if (embd_type == GgmlType::Q8_0) {
         hipLaunchKernelGGL(k_embed_lookup_q8_0, dim3(hidden_size / QK8_0, batch), dim3(32), 0, stream,
                            static_cast<const block_q8_0 *>(embd_weight), d_tokens, d_params,
+                           hidden_size, out_embd, out_res_hc);
+    } else if (embd_type == GgmlType::Q4_0) {
+        hipLaunchKernelGGL(k_embed_lookup_q4_0, dim3(hidden_size / QK4_0, batch), dim3(32), 0, stream,
+                           static_cast<const block_q4_0 *>(embd_weight), d_tokens, d_params,
+                           hidden_size, out_embd, out_res_hc);
+    } else if (embd_type == GgmlType::Q4_K) {
+        hipLaunchKernelGGL(k_embed_lookup_q4_K, dim3(hidden_size / QK_K, batch), dim3(32), 0, stream,
+                           static_cast<const block_q4_K *>(embd_weight), d_tokens, d_params,
                            hidden_size, out_embd, out_res_hc);
     } else if (embd_type == GgmlType::BF16) {
         hipLaunchKernelGGL(k_embed_lookup_bf16, dim3((hidden_size + 255) / 256, batch), dim3(256), 0, stream,

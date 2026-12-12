@@ -11,8 +11,10 @@ namespace qwen4 {
 enum class GgmlType : uint32_t {
     F32  = 0,
     F16  = 1,
+    Q4_0 = 2,
     Q5_1 = 7,
     Q8_0 = 8,
+    Q4_K = 12,
     Q5_K = 13,
     Q6_K = 14,
     BF16 = 30,
@@ -49,6 +51,8 @@ public:
 
     // Opens a single GGUF or auto-discovers all shards of a split GGUF (*-00001-of-0000N.gguf).
     bool open(const std::string & path);
+    // Appends an external GGUF shard (e.g. standalone PLE/engram table); overrides duplicate tensor names.
+    bool add_extra_shard(const std::string & path);
     void close();
 
     uint32_t version() const { return version_; }

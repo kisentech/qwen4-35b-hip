@@ -1,5 +1,9 @@
 #include "qwen4/wtile.hpp"
+#include "qwen4/config.hpp"
+#include "qwen4/hip_utils.hpp"
+#include "qwen4/kernels.hpp"
 
+#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -133,6 +137,29 @@ inline void pack_q5_lane(const uint8_t u5[16], uint32_t & ql0, uint32_t & ql1, u
     }
 }
 
+// Extract 16 consecutive u4 values [0..15] from a block_q4_K at (sub32 in 0..7, kh in 0..1).
+inline void extract_q4_k_half(const block_q4_K & blk, int sub32, int kh, uint8_t u4[16]) {
+    const int j   = sub32 >> 1; // 0..3
+    const int sub = sub32 & 1;  // 0 or 1
+    const uint8_t * qs = blk.qs + j * 32;
+    const int l0  = kh * 16;
+    for (int i = 0; i < 16; ++i) {
+        const int l = l0 + i;
+        u4[i] = (sub == 0) ? static_cast<uint8_t>(qs[l] & 0x0Fu) : static_cast<uint8_t>(qs[l] >> 4);
+    }
+}
+
+// Pack 16 u4 values into (ql0, ql1): low4 = [0..3]/[8..11], high4 = [4..7]/[12..15].
+inline void pack_q4_lane(const uint8_t u4[16], uint32_t & ql0, uint32_t & ql1) {
+    ql0 = 0; ql1 = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t b0 = (u4[i +  0] & 0x0Fu) | ((u4[i +  4] & 0x0Fu) << 4);
+        const uint32_t b1 = (u4[i +  8] & 0x0Fu) | ((u4[i + 12] & 0x0Fu) << 4);
+        ql0 |= b0 << (8 * i);
+        ql1 |= b1 << (8 * i);
+    }
+}
+
 // Helper to resolve source row for a logical output row across concatenated RepackSources.
 struct FlatRowRef {
     const RepackSource * src;
@@ -243,6 +270,70 @@ void pack_2d_slice(const std::vector<FlatRowRef> & row_refs,
                 }
             }
         }
+    } else if (type == GgmlType::Q4_K) {
+        auto * tiles  = reinterpret_cast<WTileQ4K *>(dst_tiles);
+        auto * dm_sup = reinterpret_cast<__half2 *>(dst_scale);
+        for (int rt = rt_beg; rt < rt_end; ++rt) {
+            for (int ct = 0; ct < n_ct; ++ct) {
+                WTileQ4K & tile = tiles[static_cast<size_t>(rt) * n_ct + ct];
+                std::memset(&tile, 0, sizeof(tile));
+                const int32_t src_ct    = col_k32_map[ct];
+                const int32_t src_sb    = src_ct >> 3;
+                const int32_t src_sub32 = src_ct & 7;
+                const int32_t out_sb    = ct >> 3;
+
+                for (int r = 0; r < kWTileRows; ++r) {
+                    const auto & ref = row_refs[rt * kWTileRows + r];
+                    if (ref.src_row < 0) continue;
+                    const int32_t src_nsb = ref.src->src_cols / QK_K;
+                    const auto * src_blks = reinterpret_cast<const block_q4_K *>(ref.src->data)
+                                          + static_cast<size_t>(ref.src_row) * src_nsb;
+                    const block_q4_K & blk = src_blks[src_sb];
+
+                    if ((ct & 7) == 0) {
+                        uint16_t raw_dm[2] = { half_raw(blk.d), half_raw(blk.dmin) };
+                        std::memcpy(&dm_sup[static_cast<size_t>(rt * kWTileRows + r) * super_cols + out_sb], raw_dm, 4);
+                    }
+                    uint8_t sc = 0, m = 0;
+                    get_scale_min_k4(src_sub32, blk.scales, sc, m);
+                    tile.sc[r] = sc;
+                    tile.m[r]  = m;
+                    for (int kh = 0; kh < 2; ++kh) {
+                        uint8_t u4[16];
+                        extract_q4_k_half(blk, src_sub32, kh, u4);
+                        const int lane = kh * 16 + r;
+                        pack_q4_lane(u4, tile.ql[lane][0], tile.ql[lane][1]);
+                    }
+                }
+            }
+        }
+    } else if (type == GgmlType::Q4_0) {
+        auto * tiles = reinterpret_cast<WTileQ4_0 *>(dst_tiles);
+        for (int rt = rt_beg; rt < rt_end; ++rt) {
+            for (int ct = 0; ct < n_ct; ++ct) {
+                WTileQ4_0 & tile = tiles[static_cast<size_t>(rt) * n_ct + ct];
+                std::memset(&tile, 0, sizeof(tile));
+                const int32_t src_ct = col_k32_map[ct];
+                for (int r = 0; r < kWTileRows; ++r) {
+                    const auto & ref = row_refs[rt * kWTileRows + r];
+                    if (ref.src_row < 0) continue;
+                    const int32_t src_nblk = ref.src->src_cols / QK4_0;
+                    const auto * src_blks = reinterpret_cast<const block_q4_0 *>(ref.src->data)
+                                          + static_cast<size_t>(ref.src_row) * src_nblk;
+                    const block_q4_0 & blk = src_blks[src_ct];
+                    tile.d[r] = blk.d;
+                    for (int kh = 0; kh < 2; ++kh) {
+                        uint8_t u4[16];
+                        for (int i = 0; i < 16; ++i) {
+                            u4[i] = (kh == 0) ? static_cast<uint8_t>(blk.qs[i] & 0x0Fu)
+                                              : static_cast<uint8_t>(blk.qs[i] >> 4);
+                        }
+                        const int lane = kh * 16 + r;
+                        pack_q4_lane(u4, tile.qs[lane][0], tile.qs[lane][1]);
+                    }
+                }
+            }
+        }
     }
     (void) rows_pad;
 }
@@ -272,8 +363,8 @@ PackedHostBuffer repack_2d_to_wtile(const std::vector<RepackSource> & sources, i
     const int32_t cols = static_cast<int32_t>(col_k32_map.size()) * kWTileCols;
     const int32_t n_ct = static_cast<int32_t>(col_k32_map.size());
 
-    // Verify super-block alignment invariant for Q6_K / Q5_K
-    if (type == GgmlType::Q6_K || type == GgmlType::Q5_K) {
+    // Verify super-block alignment invariant for Q6_K / Q5_K / Q4_K
+    if (type == GgmlType::Q6_K || type == GgmlType::Q5_K || type == GgmlType::Q4_K) {
         for (int ct = 0; ct < n_ct; ++ct) {
             assert((col_k32_map[ct] >> 3) == (col_k32_map[(ct & ~7)] >> 3) &&
                    "WTile super-block crossing within 8-tile group not allowed");
@@ -321,6 +412,13 @@ PackedHostBuffer repack_2d_to_wtile(const std::vector<RepackSource> & sources, i
         out.kind      = WTileKind::TILE_Q5;
         tile_sz       = sizeof(WTileQ5);
         scale_elem_sz = sizeof(__half2);
+    } else if (type == GgmlType::Q4_K) {
+        out.kind      = WTileKind::TILE_Q4K;
+        tile_sz       = sizeof(WTileQ4K);
+        scale_elem_sz = sizeof(__half2);
+    } else if (type == GgmlType::Q4_0) {
+        out.kind = WTileKind::TILE_Q4_0;
+        tile_sz  = sizeof(WTileQ4_0);
     } else {
         std::fprintf(stderr, "repack_2d_to_wtile: unsupported type %s\n", ggml_type_name(type));
         std::exit(1);
@@ -369,7 +467,7 @@ PackedHostBuffer repack_moe_3d_to_wtile(const uint8_t * primary_data,
     std::vector<int32_t> col_k32_map(n_ct);
     for (int c = 0; c < n_ct; ++c) col_k32_map[c] = col_start / kWTileCols + c;
 
-    if (type == GgmlType::Q6_K || type == GgmlType::Q5_K) {
+    if (type == GgmlType::Q6_K || type == GgmlType::Q5_K || type == GgmlType::Q4_K) {
         for (int ct = 0; ct < n_ct; ++ct) {
             assert((col_k32_map[ct] >> 3) == (col_k32_map[(ct & ~7)] >> 3) &&
                    "MoE WTile super-block crossing within 8-tile group not allowed");
@@ -396,6 +494,10 @@ PackedHostBuffer repack_moe_3d_to_wtile(const uint8_t * primary_data,
         out.kind = WTileKind::TILE_Q6; tile_sz = sizeof(WTileQ6); scale_elem_sz = sizeof(__half);
     } else if (type == GgmlType::Q5_K) {
         out.kind = WTileKind::TILE_Q5; tile_sz = sizeof(WTileQ5); scale_elem_sz = sizeof(__half2);
+    } else if (type == GgmlType::Q4_K) {
+        out.kind = WTileKind::TILE_Q4K; tile_sz = sizeof(WTileQ4K); scale_elem_sz = sizeof(__half2);
+    } else if (type == GgmlType::Q4_0) {
+        out.kind = WTileKind::TILE_Q4_0; tile_sz = sizeof(WTileQ4_0);
     } else {
         std::fprintf(stderr, "repack_moe_3d_to_wtile: unsupported type %s\n", ggml_type_name(type));
         std::exit(1);
@@ -521,6 +623,48 @@ void dequantize_wtile_cpu(const PackedHostBuffer & buf, float * out_f32, int32_t
                             dst[kh * 16 + i +  4] = dsc * q1 - dm;
                             dst[kh * 16 + i +  8] = dsc * q2 - dm;
                             dst[kh * 16 + i + 12] = dsc * q3 - dm;
+                        }
+                    }
+                } else if (buf.kind == WTileKind::TILE_Q4K) {
+                    const auto & tile = reinterpret_cast<const WTileQ4K *>(tbase)[static_cast<size_t>(rt) * n_ct + ct];
+                    const auto * dm_sup = reinterpret_cast<const __half2 *>(sbase);
+                    uint16_t raw_dm[2];
+                    std::memcpy(raw_dm, &dm_sup[static_cast<size_t>(row) * buf.super_cols + (ct >> 3)], 4);
+                    const float d    = half_to_f32(raw_dm[0]);
+                    const float dmin = half_to_f32(raw_dm[1]);
+                    const float dsc  = d * static_cast<float>(tile.sc[r]);
+                    const float dm   = dmin * static_cast<float>(tile.m[r]);
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int lane = kh * 16 + r;
+                        const uint32_t ql0 = tile.ql[lane][0];
+                        const uint32_t ql1 = tile.ql[lane][1];
+                        for (int i = 0; i < 4; ++i) {
+                            const int q0 = static_cast<int>((ql0 >> (8 * i)) & 0x0Fu);
+                            const int q1 = static_cast<int>(((ql0 >> (8 * i)) >> 4) & 0x0Fu);
+                            const int q2 = static_cast<int>((ql1 >> (8 * i)) & 0x0Fu);
+                            const int q3 = static_cast<int>(((ql1 >> (8 * i)) >> 4) & 0x0Fu);
+                            dst[kh * 16 + i +  0] = dsc * q0 - dm;
+                            dst[kh * 16 + i +  4] = dsc * q1 - dm;
+                            dst[kh * 16 + i +  8] = dsc * q2 - dm;
+                            dst[kh * 16 + i + 12] = dsc * q3 - dm;
+                        }
+                    }
+                } else if (buf.kind == WTileKind::TILE_Q4_0) {
+                    const auto & tile = reinterpret_cast<const WTileQ4_0 *>(tbase)[static_cast<size_t>(rt) * n_ct + ct];
+                    const float d = half_to_f32(half_raw(tile.d[r]));
+                    for (int kh = 0; kh < 2; ++kh) {
+                        const int lane = kh * 16 + r;
+                        const uint32_t ql0 = tile.qs[lane][0];
+                        const uint32_t ql1 = tile.qs[lane][1];
+                        for (int i = 0; i < 4; ++i) {
+                            const int q0 = static_cast<int>((ql0 >> (8 * i)) & 0x0Fu) - 8;
+                            const int q1 = static_cast<int>(((ql0 >> (8 * i)) >> 4) & 0x0Fu) - 8;
+                            const int q2 = static_cast<int>((ql1 >> (8 * i)) & 0x0Fu) - 8;
+                            const int q3 = static_cast<int>(((ql1 >> (8 * i)) >> 4) & 0x0Fu) - 8;
+                            dst[kh * 16 + i +  0] = d * q0;
+                            dst[kh * 16 + i +  4] = d * q1;
+                            dst[kh * 16 + i +  8] = d * q2;
+                            dst[kh * 16 + i + 12] = d * q3;
                         }
                     }
                 }
@@ -670,7 +814,433 @@ bool run_wtile_self_test() {
         }
     }
 
-    std::fprintf(stderr, "[wtile_test] PASS: Q8_0, Q6_K (288:224), Q5_K (288:224) bit-exact (max_err = 0.0)!\n");
+    // 4. Q4_K test (including 288:224 column split!)
+    {
+        std::vector<block_q4_K> src(ROWS * (COLS / QK_K));
+        for (auto & b : src) {
+            b.d    = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 50 + 1) * 0.001f));
+            b.dmin = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 50 + 1) * 0.001f));
+            for (int i = 0; i < 12;  ++i) b.scales[i] = static_cast<uint8_t>(rng() & 0xFF);
+            for (int i = 0; i < 128; ++i) b.qs[i]     = static_cast<uint8_t>(rng() & 0xFF);
+        }
+        std::vector<float> ref(ROWS * COLS);
+        for (int r = 0; r < ROWS; ++r) {
+            for (int sb = 0; sb < COLS / QK_K; ++sb) {
+                const auto & blk = src[r * (COLS / QK_K) + sb];
+                const float d    = half_to_f32(half_raw(blk.d));
+                const float dmin = half_to_f32(half_raw(blk.dmin));
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t sc1, m1, sc2, m2;
+                    get_scale_min_k4(2 * j + 0, blk.scales, sc1, m1);
+                    get_scale_min_k4(2 * j + 1, blk.scales, sc2, m2);
+                    float * y = ref.data() + r * COLS + sb * QK_K + j * 64;
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t ql = blk.qs[j * 32 + l];
+                        y[l +  0] = d * sc1 * (ql & 0xF) - dmin * m1;
+                        y[l + 32] = d * sc2 * (ql >> 4)  - dmin * m2;
+                    }
+                }
+            }
+        }
+        RepackSource rs0{}, rs1{};
+        rs0.data = reinterpret_cast<const uint8_t *>(src.data());
+        rs0.type = GgmlType::Q4_K; rs0.src_cols = COLS; rs0.src_rows = ROWS; rs0.col_start = 0; rs0.col_count = 288;
+        rs1 = rs0; rs1.col_start = 288; rs1.col_count = 224;
+        auto p0 = repack_2d_to_wtile({ rs0 }, 2);
+        auto p1 = repack_2d_to_wtile({ rs1 }, 2);
+        std::vector<float> g0(ROWS * 288), g1(ROWS * 224);
+        dequantize_wtile_cpu(p0, g0.data());
+        dequantize_wtile_cpu(p1, g1.data());
+        float max_err = 0.0f;
+        for (int r = 0; r < ROWS; ++r) {
+            for (int c = 0; c < 288; ++c) max_err = std::max(max_err, std::fabs(ref[r * COLS + c] - g0[r * 288 + c]));
+            for (int c = 0; c < 224; ++c) max_err = std::max(max_err, std::fabs(ref[r * COLS + 288 + c] - g1[r * 224 + c]));
+        }
+        if (max_err > 0.0f) {
+            std::fprintf(stderr, "[wtile_test] Q4_K FAILED max_err=%g\n", max_err);
+            return false;
+        }
+    }
+
+    // 5. Q4_0 test (including 288:224 column split!)
+    {
+        std::vector<block_q4_0> src(ROWS * (COLS / QK4_0));
+        for (auto & b : src) {
+            b.d = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 100 + 1) * 0.001f));
+            for (int i = 0; i < QK4_0 / 2; ++i) b.qs[i] = static_cast<uint8_t>(rng() & 0xFF);
+        }
+        std::vector<float> ref(ROWS * COLS);
+        for (int r = 0; r < ROWS; ++r) {
+            for (int b = 0; b < COLS / QK4_0; ++b) {
+                const auto & blk = src[r * (COLS / QK4_0) + b];
+                const float d = half_to_f32(half_raw(blk.d));
+                for (int i = 0; i < 16; ++i) {
+                    ref[r * COLS + b * QK4_0 + i +  0] = d * (static_cast<int>(blk.qs[i] & 0xF) - 8);
+                    ref[r * COLS + b * QK4_0 + i + 16] = d * (static_cast<int>(blk.qs[i] >> 4)  - 8);
+                }
+            }
+        }
+        RepackSource rs0{}, rs1{};
+        rs0.data = reinterpret_cast<const uint8_t *>(src.data());
+        rs0.type = GgmlType::Q4_0; rs0.src_cols = COLS; rs0.src_rows = ROWS; rs0.col_start = 0; rs0.col_count = 288;
+        rs1 = rs0; rs1.col_start = 288; rs1.col_count = 224;
+        auto p0 = repack_2d_to_wtile({ rs0 }, 2);
+        auto p1 = repack_2d_to_wtile({ rs1 }, 2);
+        std::vector<float> g0(ROWS * 288), g1(ROWS * 224);
+        dequantize_wtile_cpu(p0, g0.data());
+        dequantize_wtile_cpu(p1, g1.data());
+        float max_err = 0.0f;
+        for (int r = 0; r < ROWS; ++r) {
+            for (int c = 0; c < 288; ++c) max_err = std::max(max_err, std::fabs(ref[r * COLS + c] - g0[r * 288 + c]));
+            for (int c = 0; c < 224; ++c) max_err = std::max(max_err, std::fabs(ref[r * COLS + 288 + c] - g1[r * 224 + c]));
+        }
+        if (max_err > 0.0f) {
+            std::fprintf(stderr, "[wtile_test] Q4_0 FAILED max_err=%g\n", max_err);
+            return false;
+        }
+    }
+
+    std::fprintf(stderr, "[wtile_test] PASS: Q8_0, Q6_K, Q5_K, Q4_K, Q4_0 (288:224) bit-exact (max_err = 0.0)!\n");
+    return true;
+}
+
+bool run_wtile_gpu_self_test() {
+    if (!run_wtile_self_test()) return false;
+
+    int ndev = 0;
+    HIP_CHECK(hipGetDeviceCount(&ndev));
+    if (ndev <= 0) {
+        std::fprintf(stderr, "[wtile_gpu_test] No HIP devices found\n");
+        return false;
+    }
+
+    std::mt19937 rng(1337);
+    auto rand_f = [&](float scale) {
+        return (static_cast<float>(rng() % 2001) - 1000.0f) * (scale / 1000.0f);
+    };
+    auto silu = [](float x) { return x / (1.0f + std::exp(-x)); };
+
+    auto make_raw_blocks = [&](GgmlType type, int32_t rows, int32_t cols, int32_t depth) -> std::vector<uint8_t> {
+        const size_t total_rows = static_cast<size_t>(rows) * depth;
+        if (type == GgmlType::Q4_K) {
+            std::vector<uint8_t> buf(total_rows * (cols / QK_K) * sizeof(block_q4_K));
+            auto * blks = reinterpret_cast<block_q4_K *>(buf.data());
+            const size_t nb = total_rows * (cols / QK_K);
+            for (size_t i = 0; i < nb; ++i) {
+                blks[i].d    = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 10 + 1) * 0.00008f));
+                blks[i].dmin = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 10 + 1) * 0.0004f));
+                for (int k = 0; k < 12;  ++k) blks[i].scales[k] = static_cast<uint8_t>(rng() & 0xFF);
+                for (int k = 0; k < 128; ++k) blks[i].qs[k]     = static_cast<uint8_t>(rng() & 0xFF);
+            }
+            return buf;
+        } else {
+            std::vector<uint8_t> buf(total_rows * (cols / QK4_0) * sizeof(block_q4_0));
+            auto * blks = reinterpret_cast<block_q4_0 *>(buf.data());
+            const size_t nb = total_rows * (cols / QK4_0);
+            for (size_t i = 0; i < nb; ++i) {
+                blks[i].d = raw_to_half(f32_to_half_bits(static_cast<float>(rng() % 10 + 1) * 0.0005f));
+                for (int k = 0; k < QK4_0 / 2; ++k) blks[i].qs[k] = static_cast<uint8_t>(rng() & 0xFF);
+            }
+            return buf;
+        }
+    };
+
+    auto upload_wtile = [](const PackedHostBuffer & pb) -> WTileMatrix {
+        WTileMatrix wm{};
+        wm.kind                = pb.kind;
+        wm.rows                = pb.rows;
+        wm.rows_pad            = pb.rows_pad;
+        wm.cols                = pb.cols;
+        wm.depth               = pb.depth;
+        wm.super_cols          = pb.super_cols;
+        wm.tiles_bytes         = pb.tiles.size();
+        wm.scale_bytes         = pb.super_scale.size();
+        wm.expert_tile_stride  = pb.expert_tile_stride;
+        wm.expert_scale_stride = pb.expert_scale_stride;
+        HIP_CHECK(hipMalloc(&wm.tiles, wm.tiles_bytes));
+        HIP_CHECK(hipMemcpy(wm.tiles, pb.tiles.data(), wm.tiles_bytes, hipMemcpyHostToDevice));
+        if (wm.scale_bytes > 0) {
+            HIP_CHECK(hipMalloc(&wm.super_scale, wm.scale_bytes));
+            HIP_CHECK(hipMemcpy(wm.super_scale, pb.super_scale.data(), wm.scale_bytes, hipMemcpyHostToDevice));
+        }
+        return wm;
+    };
+    auto free_wtile = [](WTileMatrix & wm) {
+        if (wm.tiles) HIP_CHECK(hipFree(wm.tiles));
+        if (wm.super_scale) HIP_CHECK(hipFree(wm.super_scale));
+        wm = WTileMatrix{};
+    };
+
+    // Quantize FP32 x -> block_q8_1 on CPU matching k_quantize_q8_1 for exact reference
+    auto dequant_q8_1_vec = [](const std::vector<float> & x, int32_t cols, int32_t batch) -> std::vector<float> {
+        std::vector<float> out(x.size());
+        const int32_t nb = cols / QK8_0;
+        for (int b = 0; b < batch; ++b) {
+            for (int blk = 0; blk < nb; ++blk) {
+                const float * src = x.data() + static_cast<size_t>(b) * cols + blk * QK8_0;
+                float amax = 0.0f;
+                for (int i = 0; i < QK8_0; ++i) amax = std::max(amax, std::fabs(src[i]));
+                const float d  = amax / 127.0f;
+                const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                for (int i = 0; i < QK8_0; ++i) {
+                    const int q = static_cast<int>(std::nearbyint(src[i] * id));
+                    out[static_cast<size_t>(b) * cols + blk * QK8_0 + i] = static_cast<float>(q) * d;
+                }
+            }
+        }
+        return out;
+    };
+
+    for (int dev = 0; dev < ndev; ++dev) {
+        HIP_CHECK(hipSetDevice(dev));
+        hipDeviceProp_t prop{};
+        HIP_CHECK(hipGetDeviceProperties(&prop, dev));
+        hipStream_t stream = nullptr;
+        HIP_CHECK(hipStreamCreate(&stream));
+
+        for (GgmlType qtype : { GgmlType::Q4_K, GgmlType::Q4_0 }) {
+            // A. Matmul paths: Split-K (rows=260, cols=2048, B=1,3), K4 (rows=512, cols=512, B=2),
+            //    Standard GEMV (rows=4208, cols=512, B=1), WMMA (rows=512, cols=512, B=19)
+            struct Case { const char * name; int32_t rows; int32_t cols; int32_t batch; };
+            Case cases[] = {
+                { "splitk_b1", 260,  2048, 1  },
+                { "splitk_b3", 260,  2048, 3  },
+                { "k4_b2",     512,  512,  2  },
+                { "gemv_b1",   4208, 512,  1  },
+                { "wmma_b19",  512,  512,  19 },
+            };
+
+            for (const auto & tc : cases) {
+                auto raw = make_raw_blocks(qtype, tc.rows, tc.cols, 1);
+                RepackSource rs{};
+                rs.data = raw.data(); rs.type = qtype; rs.src_cols = tc.cols; rs.src_rows = tc.rows;
+                auto pb = repack_2d_to_wtile({ rs }, 4);
+                std::vector<float> w_f32(static_cast<size_t>(tc.rows) * tc.cols);
+                dequantize_wtile_cpu(pb, w_f32.data());
+                auto wm = upload_wtile(pb);
+
+                std::vector<float> hx(static_cast<size_t>(tc.batch) * tc.cols);
+                for (auto & v : hx) v = rand_f(1.0f);
+                auto hx_q = dequant_q8_1_vec(hx, tc.cols, tc.batch);
+
+                float * dx = nullptr, * dy = nullptr;
+                void  * dxq = nullptr;
+                HIP_CHECK(hipMalloc(&dx, hx.size() * sizeof(float)));
+                HIP_CHECK(hipMalloc(&dxq, static_cast<size_t>(tc.batch) * (tc.cols / QK8_0) * sizeof(block_q8_1)));
+                HIP_CHECK(hipMalloc(&dy, static_cast<size_t>(tc.batch) * tc.rows * sizeof(float)));
+                HIP_CHECK(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice));
+
+                launch_quantize_q8_1(dx, dxq, tc.cols, tc.batch, stream);
+                launch_wtile_matmul(wm, dxq, dy, nullptr, tc.batch, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+
+                std::vector<float> hy(static_cast<size_t>(tc.batch) * tc.rows);
+                HIP_CHECK(hipMemcpy(hy.data(), dy, hy.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+                double max_abs = 0.0, max_ref = 1e-6;
+                for (int b = 0; b < tc.batch; ++b) {
+                    for (int r = 0; r < tc.rows; ++r) {
+                        double ref = 0.0;
+                        const float * wr = w_f32.data() + static_cast<size_t>(r) * tc.cols;
+                        const float * xr = hx_q.data() + static_cast<size_t>(b) * tc.cols;
+                        for (int c = 0; c < tc.cols; ++c) ref += static_cast<double>(wr[c]) * xr[c];
+                        max_ref = std::max(max_ref, std::fabs(ref));
+                        max_abs = std::max(max_abs, std::fabs(ref - static_cast<double>(hy[static_cast<size_t>(b) * tc.rows + r])));
+                    }
+                }
+                const double rel = max_abs / max_ref;
+                HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dxq)); HIP_CHECK(hipFree(dy));
+                free_wtile(wm);
+
+                if (rel > 2e-3) {
+                    std::fprintf(stderr, "[wtile_gpu_test] FAIL dev=%d (%s) type=%s case=%s rel=%.6g max_abs=%.6g\n",
+                                 dev, prop.gcnArchName, ggml_type_name(qtype), tc.name, rel, max_abs);
+                    HIP_CHECK(hipStreamDestroy(stream));
+                    return false;
+                }
+            }
+
+            // B. MoE Decode + MoE Grouped Prefill WMMA + Shared Expert
+            {
+                constexpr int32_t H = 512, FFN = 256, NEXP = 16, B_DEC = 2, B_PRE = 20;
+                auto raw_g = make_raw_blocks(qtype, FFN, H, NEXP);
+                auto raw_u = make_raw_blocks(qtype, FFN, H, NEXP);
+                auto raw_d = make_raw_blocks(qtype, H, FFN, NEXP);
+                auto pb_gu = repack_moe_3d_to_wtile(raw_g.data(), raw_u.data(), qtype, H, FFN, NEXP, 0, FFN, 0, H, 4);
+                auto pb_dn = repack_moe_3d_to_wtile(raw_d.data(), nullptr,      qtype, FFN, H, NEXP, 0, H, 0, FFN, 4);
+                auto wm_gu = upload_wtile(pb_gu);
+                auto wm_dn = upload_wtile(pb_dn);
+
+                // Shared expert uses expert 0 weights
+                RepackSource sg{}, su{}, sd{};
+                sg.data = raw_g.data(); sg.type = qtype; sg.src_cols = H;   sg.src_rows = FFN;
+                su.data = raw_u.data(); su.type = qtype; su.src_cols = H;   su.src_rows = FFN;
+                sd.data = raw_d.data(); sd.type = qtype; sd.src_cols = FFN; sd.src_rows = H;
+                auto pb_sgu = repack_2d_to_wtile({ sg, su }, 4);
+                auto pb_sdn = repack_2d_to_wtile({ sd }, 4);
+                auto wm_sgu = upload_wtile(pb_sgu);
+                auto wm_sdn = upload_wtile(pb_sdn);
+
+                std::vector<std::vector<float>> wg_cpu(NEXP), wd_cpu(NEXP);
+                for (int e = 0; e < NEXP; ++e) {
+                    wg_cpu[e].resize(static_cast<size_t>(2 * FFN) * H);
+                    wd_cpu[e].resize(static_cast<size_t>(H) * FFN);
+                    dequantize_wtile_cpu(pb_gu, wg_cpu[e].data(), e);
+                    dequantize_wtile_cpu(pb_dn, wd_cpu[e].data(), e);
+                }
+
+                std::vector<float> hx(static_cast<size_t>(B_PRE) * H);
+                for (auto & v : hx) v = rand_f(1.0f);
+                auto hx_q = dequant_q8_1_vec(hx, H, B_PRE);
+                std::vector<int32_t> h_ids(static_cast<size_t>(B_PRE) * ModelConfig::kNumExpertsUsed);
+                std::vector<float>   h_wts(static_cast<size_t>(B_PRE) * ModelConfig::kNumExpertsUsed);
+                for (int b = 0; b < B_PRE; ++b) {
+                    for (int k = 0; k < ModelConfig::kNumExpertsUsed; ++k) {
+                        h_ids[b * 8 + k] = (b * 3 + k * 2) % NEXP;
+                        h_wts[b * 8 + k] = 0.05f + 0.02f * k;
+                    }
+                }
+                std::vector<float> h_sgw(H);
+                for (auto & v : h_sgw) v = rand_f(0.1f);
+
+                // Compute CPU reference for MoE (B_PRE tokens)
+                std::vector<float> ref_moe(static_cast<size_t>(B_PRE) * H, 0.0f);
+                for (int b = 0; b < B_PRE; ++b) {
+                    const float * xr = hx_q.data() + static_cast<size_t>(b) * H;
+                    for (int k = 0; k < ModelConfig::kNumExpertsUsed; ++k) {
+                        const int e = h_ids[b * 8 + k];
+                        const float wt = h_wts[b * 8 + k];
+                        std::vector<float> act(FFN);
+                        for (int r = 0; r < FFN; ++r) {
+                            double g = 0.0, u = 0.0;
+                            const float * gr = wg_cpu[e].data() + static_cast<size_t>(r) * H;
+                            const float * ur = wg_cpu[e].data() + static_cast<size_t>(FFN + r) * H;
+                            for (int c = 0; c < H; ++c) { g += gr[c] * xr[c]; u += ur[c] * xr[c]; }
+                            act[r] = silu(static_cast<float>(g)) * static_cast<float>(u);
+                        }
+                        auto act_q = dequant_q8_1_vec(act, FFN, 1);
+                        for (int r = 0; r < H; ++r) {
+                            double d = 0.0;
+                            const float * dr = wd_cpu[e].data() + static_cast<size_t>(r) * FFN;
+                            for (int c = 0; c < FFN; ++c) d += dr[c] * act_q[c];
+                            ref_moe[static_cast<size_t>(b) * H + r] += wt * static_cast<float>(d);
+                        }
+                    }
+                }
+
+                // Device allocations
+                float   * dx = nullptr, * d_wts = nullptr, * d_sgw = nullptr, * d_moe_f32 = nullptr;
+                int32_t * d_ids = nullptr, * d_cnt = nullptr, * d_off = nullptr, * d_sp = nullptr, * d_wt = nullptr, * d_nt = nullptr;
+                void    * dxq = nullptr, * d_hid = nullptr, * d_shid = nullptr;
+                __half  * d_slots = nullptr, * d_out16 = nullptr;
+                HIP_CHECK(hipMalloc(&dx, hx.size() * sizeof(float)));
+                HIP_CHECK(hipMalloc(&dxq, static_cast<size_t>(B_PRE) * (H / QK8_0) * sizeof(block_q8_1)));
+                HIP_CHECK(hipMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_wts, h_wts.size() * sizeof(float)));
+                HIP_CHECK(hipMalloc(&d_sgw, h_sgw.size() * sizeof(float)));
+                HIP_CHECK(hipMalloc(&d_hid, static_cast<size_t>(B_PRE) * 8 * (FFN / QK8_0) * sizeof(block_q8_1)));
+                HIP_CHECK(hipMalloc(&d_shid, static_cast<size_t>(B_DEC) * (FFN / QK8_0) * sizeof(block_q8_1)));
+                HIP_CHECK(hipMalloc(&d_moe_f32, static_cast<size_t>(B_DEC) * H * sizeof(float)));
+                HIP_CHECK(hipMalloc(&d_cnt, ModelConfig::kNumExperts * sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_off, (ModelConfig::kNumExperts + 1) * sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_sp, static_cast<size_t>(B_PRE) * 8 * sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_wt, static_cast<size_t>(kMoeMaxWorkTiles) * 3 * sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_nt, sizeof(int32_t)));
+                HIP_CHECK(hipMalloc(&d_slots, static_cast<size_t>(B_PRE) * 8 * H * sizeof(__half)));
+                HIP_CHECK(hipMalloc(&d_out16, static_cast<size_t>(B_PRE) * H * sizeof(__half)));
+
+                HIP_CHECK(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(d_sgw, h_sgw.data(), h_sgw.size() * sizeof(float), hipMemcpyHostToDevice));
+                launch_quantize_q8_1(dx, dxq, H, B_PRE, stream);
+
+                // 1) MoE decode (B_DEC)
+                launch_wtile_moe_gate_up_swiglu(wm_gu, dxq, d_ids, d_hid, B_DEC, stream);
+                launch_wtile_moe_down_accum(wm_dn, d_hid, d_ids, d_wts, d_moe_f32, nullptr, B_DEC, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::vector<float> got_dec(static_cast<size_t>(B_DEC) * H);
+                HIP_CHECK(hipMemcpy(got_dec.data(), d_moe_f32, got_dec.size() * sizeof(float), hipMemcpyDeviceToHost));
+                double max_abs = 0.0, max_ref = 1e-6;
+                for (size_t i = 0; i < got_dec.size(); ++i) {
+                    max_ref = std::max(max_ref, std::fabs(static_cast<double>(ref_moe[i])));
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(ref_moe[i] - got_dec[i])));
+                }
+                if (max_abs / max_ref > 5e-3) {
+                    std::fprintf(stderr, "[wtile_gpu_test] FAIL dev=%d type=%s moe_decode rel=%.6g\n",
+                                 dev, ggml_type_name(qtype), max_abs / max_ref);
+                    return false;
+                }
+
+                // 2) MoE prefill grouped WMMA (B_PRE)
+                launch_wtile_moe_prefill_grouped(wm_gu, wm_dn, dxq, d_ids, d_wts,
+                                                 d_cnt, d_off, d_sp, d_wt, d_nt,
+                                                 d_hid, d_slots, d_out16, B_PRE, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::vector<__half> got_pre16(static_cast<size_t>(B_PRE) * H);
+                HIP_CHECK(hipMemcpy(got_pre16.data(), d_out16, got_pre16.size() * sizeof(__half), hipMemcpyDeviceToHost));
+                max_abs = 0.0; max_ref = 1e-6;
+                for (size_t i = 0; i < got_pre16.size(); ++i) {
+                    const float gv = half_to_f32(half_raw(got_pre16[i]));
+                    max_ref = std::max(max_ref, std::fabs(static_cast<double>(ref_moe[i])));
+                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(ref_moe[i] - gv)));
+                }
+                if (max_abs / max_ref > 8e-3) {
+                    std::fprintf(stderr, "[wtile_gpu_test] FAIL dev=%d type=%s moe_prefill_wmma rel=%.6g\n",
+                                 dev, ggml_type_name(qtype), max_abs / max_ref);
+                    return false;
+                }
+
+                // 3) Shared Expert Gate+Up+SwiGLU + Down+GatedAdd (B_DEC)
+                HIP_CHECK(hipMemsetAsync(d_out16, 0, static_cast<size_t>(B_DEC) * H * sizeof(__half), stream));
+                launch_wtile_shexp_gate_up_swiglu(wm_sgu, dxq, d_shid, B_DEC, stream);
+                launch_wtile_shexp_down_gated_add_f16(wm_sdn, d_shid, dx, d_sgw, d_out16, B_DEC, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::vector<__half> got_sh16(static_cast<size_t>(B_DEC) * H);
+                HIP_CHECK(hipMemcpy(got_sh16.data(), d_out16, got_sh16.size() * sizeof(__half), hipMemcpyDeviceToHost));
+                max_abs = 0.0; max_ref = 1e-6;
+                for (int b = 0; b < B_DEC; ++b) {
+                    const float * xr = hx_q.data() + static_cast<size_t>(b) * H;
+                    double gd = 0.0;
+                    for (int c = 0; c < H; ++c) gd += hx[static_cast<size_t>(b) * H + c] * h_sgw[c];
+                    const float gate = 1.0f / (1.0f + std::exp(-static_cast<float>(gd)));
+                    std::vector<float> act(FFN);
+                    for (int r = 0; r < FFN; ++r) {
+                        double g = 0.0, u = 0.0;
+                        const float * gr = wg_cpu[0].data() + static_cast<size_t>(r) * H;
+                        const float * ur = wg_cpu[0].data() + static_cast<size_t>(FFN + r) * H;
+                        for (int c = 0; c < H; ++c) { g += gr[c] * xr[c]; u += ur[c] * xr[c]; }
+                        act[r] = silu(static_cast<float>(g)) * static_cast<float>(u);
+                    }
+                    auto act_q = dequant_q8_1_vec(act, FFN, 1);
+                    for (int r = 0; r < H; ++r) {
+                        double d = 0.0;
+                        const float * dr = wd_cpu[0].data() + static_cast<size_t>(r) * FFN;
+                        for (int c = 0; c < FFN; ++c) d += dr[c] * act_q[c];
+                        const float ref_v = static_cast<float>(d) * gate;
+                        const float gv = half_to_f32(half_raw(got_sh16[static_cast<size_t>(b) * H + r]));
+                        max_ref = std::max(max_ref, std::fabs(static_cast<double>(ref_v)));
+                        max_abs = std::max(max_abs, std::fabs(static_cast<double>(ref_v - gv)));
+                    }
+                }
+                if (max_abs / max_ref > 8e-3) {
+                    std::fprintf(stderr, "[wtile_gpu_test] FAIL dev=%d type=%s shexp rel=%.6g\n",
+                                 dev, ggml_type_name(qtype), max_abs / max_ref);
+                    return false;
+                }
+
+                HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dxq)); HIP_CHECK(hipFree(d_ids));
+                HIP_CHECK(hipFree(d_wts)); HIP_CHECK(hipFree(d_sgw)); HIP_CHECK(hipFree(d_hid));
+                HIP_CHECK(hipFree(d_shid)); HIP_CHECK(hipFree(d_moe_f32)); HIP_CHECK(hipFree(d_cnt));
+                HIP_CHECK(hipFree(d_off)); HIP_CHECK(hipFree(d_sp)); HIP_CHECK(hipFree(d_wt));
+                HIP_CHECK(hipFree(d_nt)); HIP_CHECK(hipFree(d_slots)); HIP_CHECK(hipFree(d_out16));
+                free_wtile(wm_gu); free_wtile(wm_dn); free_wtile(wm_sgu); free_wtile(wm_sdn);
+            }
+        }
+        HIP_CHECK(hipStreamDestroy(stream));
+        std::printf("[PASS] wtile_gpu_test dev=%d (%s): Q4_K & Q4_0 Split-K/K4/GEMV/WMMA/MoE/MoE-WMMA/Shexp verified.\n",
+                    dev, prop.gcnArchName);
+    }
     return true;
 }
 
