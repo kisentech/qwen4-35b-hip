@@ -364,6 +364,10 @@ bool GgufFile::open(const std::string & path) {
     return true;
 }
 
+bool GgufFile::add_extra_shard(const std::string & path) {
+    return open_shard(path, static_cast<uint32_t>(shards_.size()), false);
+}
+
 const TensorInfo * GgufFile::find_tensor(const std::string & name) const {
     auto it = tensor_index_.find(name);
     if (it == tensor_index_.end()) return nullptr;

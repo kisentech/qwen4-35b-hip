@@ -51,6 +51,8 @@ public:
 
     // Opens a single GGUF or auto-discovers all shards of a split GGUF (*-00001-of-0000N.gguf).
     bool open(const std::string & path);
+    // Appends an external GGUF shard (e.g. standalone PLE/engram table); overrides duplicate tensor names.
+    bool add_extra_shard(const std::string & path);
     void close();
 
     uint32_t version() const { return version_; }

@@ -26,9 +26,9 @@ void print_usage(const char * prog) {
         "  %s --test-chat <model.gguf>\n"
         "  %s --test-wtile\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
-        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--no-graphs]\n"
+        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--ple PATH] [--no-graphs]\n"
         "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
-        "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n",
+        "                  [--host-moe-layers N] [--mtp N] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n",
         prog, prog, prog, prog, prog);
 }
 
@@ -62,6 +62,7 @@ int main(int argc, char ** argv) {
     std::string prompt       = "Hello! Tell me a short fact about GPUs.";
     int32_t     max_tokens   = 128;
     int32_t     max_ctx      = 131072;
+    bool        ctx_explicit = false;
     int32_t     bench_pos    = 0;
     int32_t     bench_pp     = 0;
     int32_t     exp_split       = 256;
@@ -71,6 +72,7 @@ int main(int argc, char ** argv) {
     std::string host         = "0.0.0.0";
     int         port         = 8080;
     std::string api_key_file;
+    std::string ple_gguf_path;
     std::string ple_bf16_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +102,7 @@ int main(int argc, char ** argv) {
             temperature = std::atof(argv[++i]);
         } else if (a == "--ctx" && i + 1 < argc) {
             max_ctx = std::atoi(argv[++i]);
+            ctx_explicit = true;
         } else if (a == "--bench-pos" && i + 1 < argc) {
             bench_pos = std::atoi(argv[++i]);
         } else if (a == "--bench-pp" && i + 1 < argc) {
@@ -118,6 +121,8 @@ int main(int argc, char ** argv) {
             port = std::atoi(argv[++i]);
         } else if (a == "--api-key-file" && i + 1 < argc) {
             api_key_file = argv[++i];
+        } else if (a == "--ple" && i + 1 < argc) {
+            ple_gguf_path = argv[++i];
         } else if (a == "--ple-bf16" && i + 1 < argc) {
             ple_bf16_path = argv[++i];
         } else if (a == "-h" || a == "--help") {
@@ -159,9 +164,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (!ctx_explicit && model_path.find("Custom-Q6Q4") != std::string::npos) {
+        max_ctx = 176128;
+    }
+
     GgufFile gguf;
     if (!gguf.open(model_path)) {
         std::fprintf(stderr, "Failed to open GGUF: %s\n", model_path.c_str());
+        return 1;
+    }
+    if (!ple_gguf_path.empty() && !gguf.add_extra_shard(ple_gguf_path)) {
+        std::fprintf(stderr, "Failed to open external PLE GGUF: %s\n", ple_gguf_path.c_str());
         return 1;
     }
 
