@@ -898,6 +898,7 @@ int run_http_server(Engine & engine, const Tokenizer & tokenizer, const ServerCo
         sp.presence_penalty   = static_cast<float>(d_pres_pen);
         sp.seed               = static_cast<uint64_t>(d_seed);
         sp.mtp_depth          = cfg.mtp_depth;
+        sp.mtp_adaptive       = cfg.mtp_adaptive;
         sp.max_tokens  = has_max_tok
                              ? std::clamp<int32_t>(static_cast<int32_t>(d_max_tok), 1, avail_ctx)
                              : avail_ctx;
@@ -1123,12 +1124,13 @@ int run_http_server(Engine & engine, const Tokenizer & tokenizer, const ServerCo
         }
 
         const int new_pp_log = std::max(0, st.prompt_tokens - st.cached_tokens);
-        std::fprintf(stderr, "[%s] %s | pp %d tok (cached=%d, %.1f ms, %.1f tok/s) | tg %d tok (%.1f tok/s, steps=%d, acc=%d/%d)%s\n",
+        std::fprintf(stderr, "[%s] %s | pp %d tok (cached=%d, %.1f ms, %.1f tok/s) | tg %d tok (%.1f tok/s, steps=%d, acc=%d/%d, depths 1/2/3=%d/%d/%d)%s\n",
                      cid.c_str(), path.c_str(),
                      st.prompt_tokens, st.cached_tokens, st.prefill_ms,
                      st.prefill_ms > 0 ? new_pp_log * 1000.0 / st.prefill_ms : 0.0,
                      st.gen_tokens, st.decode_ms > 0 ? std::max(0, st.gen_tokens - 1) * 1000.0 / st.decode_ms : 0.0,
                      st.mtp_steps, st.mtp_accepted, st.mtp_drafted,
+                     st.mtp_depth_hist[1], st.mtp_depth_hist[2], st.mtp_depth_hist[3],
                      has_tools ? " [tools]" : "");
 
         ::close(cli);

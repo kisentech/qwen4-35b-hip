@@ -166,10 +166,12 @@ void launch_wtile_shexp_down_gated_add_f16(const WTileMatrix & w_down_shexp,
                                            int32_t batch, hipStream_t stream);
 
 // Linear Attention / Gated DeltaNet (fused QKVZ+BA input!)
+// `arrival` is a device int32 that must hold 0: scratch for the batch > 4 kernel, which resets it.
 void launch_ssm_pre_gdn_slots(const float * qkvz_ba, int32_t total_stride,
                               int32_t conv_dim_local, int32_t ba_offset, int32_t v_local,
                               const float * conv_w, const float * dt_bias, const float * ssm_a,
                               float * conv_state_slots, size_t conv_slot_stride,
+                              int32_t * arrival,
                               float * conv_out, float * gate_out, float * beta_out,
                               const StepParams * d_params, int32_t batch, hipStream_t stream);
 
@@ -194,9 +196,12 @@ void launch_qsa_idx_prep_fused(const float * idx_qk_out,
                                const StepParams * d_params, float eps,
                                int32_t batch, hipStream_t stream);
 
+// Indexer scoring + top-512 pool selection. `vis_pools` is a host-side upper bound on the pools
+// visible at this position (max_pools when the position is unknown, e.g. during graph capture);
+// it only sizes the grid, the kernel is correct for any position.
 void launch_qsa_score_top512(const float * idx_q, const __half * k_pool_cache,
                              float * idx_scores, int32_t * sel_blocks,
-                             const StepParams * d_params, int32_t max_pools,
+                             const StepParams * d_params, int32_t max_pools, int32_t vis_pools,
                              int32_t batch, hipStream_t stream);
 
 void launch_full_attn_prep_fused(const float * qkv_out,
@@ -231,10 +236,29 @@ void launch_mtp_eh_prep_q8_1(const float * tok_embd, const float * h_res_hc,
                              int32_t n_embd, int32_t hc, float eps,
                              int32_t batch, hipStream_t stream);
 
-// GPU Vocab-Shard Argmax & Top-K Filter
-void launch_argmax_f32(const float * logits, ArgmaxResult * out,
+// One 2048-logit tile per block maximum in the vocab-shard argmax / top-k passes.
+constexpr int kLmMaxTiles = 128;
+
+// Scratch of the vocab-shard argmax + top-k passes, one entry per logits row, zero-initialised
+// once (the kernels reset their own counters).
+struct LmReduceScratch {
+    ArgmaxResult parts[kLmMaxTiles]; // per-tile winners of the argmax pass
+    float        gmax;               // row maximum
+    int32_t      am_arrived;         // arrival counters, 0 between launches
+    int32_t      tk_arrived;
+    uint32_t     tk_count;           // candidates appended in the top-k pass
+};
+
+// launch_argmax_f32 publishes the row maximum that launch_topk_filter_f32 reads, so the two have
+// to stay in this order on the stream.
+void launch_argmax_f32(const float * logits, ArgmaxResult * out, LmReduceScratch * scratch,
                        int32_t vocab_local, int32_t vocab_offset, int32_t batch, hipStream_t stream);
-void launch_topk_filter_f32(const float * logits, TopKResult * out,
+void launch_topk_filter_f32(const float * logits, TopKResult * out, LmReduceScratch * scratch,
                             int32_t vocab_local, int32_t vocab_offset, int32_t batch, hipStream_t stream);
+
+// GPU equivalence self-test for the ops in qwen4_v2_ops.hip: every kernel that has a
+// batch > 4 or restructured variant is checked bit-exact against the variant it replaces.
+// The caller selects the device.
+bool run_v2_ops_self_test(int dev);
 
 } // namespace qwen4

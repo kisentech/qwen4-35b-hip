@@ -37,7 +37,8 @@ STEP_START = ("k_bcast_recv_to_hc_f16",   # receiver (batch <= 4)
               "k_bcast_send_f16",         # sender (batch <= 4)
               "k_bcast_send_f16_grid",    # sender (batch > 4)
               "k_bcast_wait")             # receiver (batch > 4)
-STEP_END = ("k_argmax_f32", "k_argmax_topk_fused")
+STEP_END = ("k_topk_filter_f32",         # last kernel of a step (follows k_argmax_f32)
+            "k_argmax_topk_fused")
 ARGMAX = STEP_END
 
 

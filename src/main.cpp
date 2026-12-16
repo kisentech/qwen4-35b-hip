@@ -28,9 +28,9 @@ void print_usage(const char * prog) {
         "  %s --test-chat <model.gguf>\n"
         "  %s --test-wtile\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
-        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--ple PATH] [--no-graphs]\n"
+        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--mtp-fixed] [--ple PATH] [--no-graphs]\n"
         "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
-        "                  [--host-moe-layers N] [--mtp N] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n"
+        "                  [--host-moe-layers N] [--mtp N] [--mtp-fixed] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n"
         "                  (default --host: 127.0.0.1)\n",
         prog, prog, prog, prog, prog, prog);
 }
@@ -80,7 +80,8 @@ int main(int argc, char ** argv) {
     int32_t     bench_pp     = 0;
     int32_t     exp_split       = 256;
     int32_t     host_moe_layers = 0;
-    int32_t     mtp_depth       = 2;
+    int32_t     mtp_depth       = 3;     // maximum draft depth; --mtp-fixed makes it the fixed depth
+    bool        mtp_adaptive    = true;   // --mtp-fixed: always draft mtp_depth tokens
     float       temperature  = 0.0f;
     std::string host         = "127.0.0.1";
     int         port         = 8080;
@@ -130,6 +131,8 @@ int main(int argc, char ** argv) {
             ++i; // legacy option ignored under BIA-TP
         } else if (a == "--mtp" && i + 1 < argc) {
             mtp_depth = std::atoi(argv[++i]);
+        } else if (a == "--mtp-fixed") {
+            mtp_adaptive = false;
         } else if (a == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
@@ -249,10 +252,11 @@ int main(int argc, char ** argv) {
 
     if (serve_mode) {
         ServerConfig scfg;
-        scfg.host       = host;
-        scfg.port       = port;
-        scfg.mtp_depth  = mtp_depth;
-        scfg.api_key    = loaded_api_key;
+        scfg.host        = host;
+        scfg.port        = port;
+        scfg.mtp_depth   = mtp_depth;
+        scfg.mtp_adaptive = mtp_adaptive;
+        scfg.api_key     = loaded_api_key;
         return run_http_server(engine, tok, scfg);
     }
 
@@ -291,9 +295,10 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "Prompt tokens: %zu\n", prompt_ids.size());
 
     SamplingParams sp;
-    sp.temperature = temperature;
-    sp.max_tokens  = max_tokens;
-    sp.mtp_depth   = mtp_depth;
+    sp.temperature  = temperature;
+    sp.max_tokens   = max_tokens;
+    sp.mtp_depth    = mtp_depth;
+    sp.mtp_adaptive = mtp_adaptive;
 
     GenStats stats{};
     engine.generate(
@@ -317,8 +322,9 @@ int main(int argc, char ** argv) {
         stats.gen_tokens, stats.decode_ms, ms_tok, dec_tps);
     if (stats.mtp_steps > 0) {
         const double acc = stats.mtp_drafted > 0 ? (100.0 * stats.mtp_accepted / stats.mtp_drafted) : 0.0;
-        std::fprintf(stderr, " | mtp: steps=%d drafted=%d accepted=%d (%.1f%%)",
-                     stats.mtp_steps, stats.mtp_drafted, stats.mtp_accepted, acc);
+        std::fprintf(stderr, " | mtp: steps=%d drafted=%d accepted=%d (%.1f%%), depths 1/2/3=%d/%d/%d",
+                     stats.mtp_steps, stats.mtp_drafted, stats.mtp_accepted, acc,
+                     stats.mtp_depth_hist[1], stats.mtp_depth_hist[2], stats.mtp_depth_hist[3]);
     }
     std::fprintf(stderr, "\n");
     return 0;

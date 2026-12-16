@@ -146,6 +146,8 @@ cmake --build build -j $(nproc)
 # 必要に応じて --api-key-file api.key を指定
 ```
 
+> **MTP ドラフト深度**: `--mtp N`（デフォルト 3）は 1 回の verify ステップあたりのドラフトトークン数の*上限*です。デプスごとのトークン/ミリ秒を実測して最も速いデプスを使い、8 サイクルに 1 回は他のデプスを試して推定を更新します。ドラフトがほぼ常に受理されるコードではデプス 3 が有利、散文ではデプス 1-2 が有利になります。`--mtp-fixed` で固定深度に戻ります（`--mtp 2 --mtp-fixed` が以前のバージョンの挙動です）。根拠となるプロファイルと実測値は [PLAN-SPEEDUP.md](PLAN-SPEEDUP.md) を参照してください。
+
 > **サーバ運用・セキュリティ上の注意**: `src/server.cpp` は TLS 非対応のシングルスレッド逐次処理 HTTP サーバです（`Access-Control-Allow-Origin: *`、受信タイムアウト 30 秒、リクエストボディ上限 64 MiB）。通常はデフォルトの `--host 127.0.0.1` のまま利用し、`--host 0.0.0.0` を指定する場合は信頼できる LAN / VPN または TLS 終端リバースプロキシ配下に限定し、`--api-key-file` と併用してください。
 
 ### ベンチマーク・品質検証の再現
@@ -159,6 +161,19 @@ python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url ht
 
 # 品質ベンチマーク（Greedy / 50K NIAH / Tool Call / Python コーディング20問・サブプロセス実行）
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
+
+# 数値変更の検証。このエンジンは実行ごとにビット一致しません（Split-K GEMV の float アトミック）。
+# そのため greedy 応答を統計的に比較します。旧ビルド同士の不一致率がノイズフロアで、
+# 旧 vs 新はその範囲内に収まる必要があります。
+python3 bench/greedy_agreement.py collect --out old_a.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py collect --out old_b.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py collect --out new_a.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py compare old_a.json old_b.json
+python3 bench/greedy_agreement.py compare old_a.json new_a.json
+
+# rocprofv3 トレースのカーネル別内訳（モード: decode, mtp, prefill）
+rocprofv3 --kernel-trace -T -d OUT -o k --output-format csv -- ./build/qwen4-35b-hip MODEL --bench-pos 8 --gen 2
+python3 bench/analyze_trace.py decode OUT/k_kernel_trace.csv
 ```
 
 > **品質検証についての補足**: `--self-test` で独自リパック（`WTileQ8` / `WTileQ6` / `WTileQ5`）の逆量子化精度を検証でき、`bench/compare_quality.py` でエンドツーエンドの応答品質を確認できます（コーディング 20 問は 5 秒タイムアウト付きの子サブプロセスで実行しますが、完全な OS サンドボックスではありません）。なお、`llama.cpp` との Perplexity（PPL）比較や logit 誤差の実測値は今後追記予定です。
