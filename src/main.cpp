@@ -25,12 +25,14 @@ void print_usage(const char * prog) {
         "Usage:\n"
         "  %s --self-test\n"
         "  %s --probe <model.gguf>\n"
+        "  %s --test-chat <model.gguf>\n"
+        "  %s --test-wtile\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
-        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--no-graphs]\n"
+        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--ple PATH] [--no-graphs]\n"
         "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
-        "                  [--host-moe-layers N] [--mtp N] [--api-key-file PATH] [--no-graphs]\n"
+        "                  [--host-moe-layers N] [--mtp N] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n"
         "                  (default --host: 127.0.0.1)\n",
-        prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog);
 }
 
 bool read_key_file(const std::string & path, std::string & out_key) {
@@ -63,6 +65,8 @@ int main(int argc, char ** argv) {
 
     bool        self_test    = false;
     bool        probe_only   = false;
+    bool        test_chat    = false;
+    bool        test_wtile   = false;
     bool        serve_mode   = false;
     bool        chat_mode    = false;
     bool        no_think     = false;
@@ -71,6 +75,7 @@ int main(int argc, char ** argv) {
     std::string prompt       = "Hello! Tell me a short fact about GPUs.";
     int32_t     max_tokens   = 128;
     int32_t     max_ctx      = 131072;
+    bool        ctx_explicit = false;
     int32_t     bench_pos    = 0;
     int32_t     bench_pp     = 0;
     int32_t     exp_split       = 256;
@@ -80,6 +85,7 @@ int main(int argc, char ** argv) {
     std::string host         = "127.0.0.1";
     int         port         = 8080;
     std::string api_key_file;
+    std::string ple_gguf_path;
     std::string ple_bf16_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -88,6 +94,10 @@ int main(int argc, char ** argv) {
             self_test = true;
         } else if (a == "--probe") {
             probe_only = true;
+        } else if (a == "--test-chat") {
+            test_chat = true;
+        } else if (a == "--test-wtile") {
+            test_wtile = true;
         } else if (a == "--serve") {
             serve_mode = true;
         } else if (a == "--chat") {
@@ -107,6 +117,7 @@ int main(int argc, char ** argv) {
             temperature = std::atof(argv[++i]);
         } else if (a == "--ctx" && i + 1 < argc) {
             max_ctx = std::atoi(argv[++i]);
+            ctx_explicit = true;
         } else if (a == "--bench-pos" && i + 1 < argc) {
             bench_pos = std::atoi(argv[++i]);
         } else if (a == "--bench-pp" && i + 1 < argc) {
@@ -125,6 +136,8 @@ int main(int argc, char ** argv) {
             port = std::atoi(argv[++i]);
         } else if (a == "--api-key-file" && i + 1 < argc) {
             api_key_file = argv[++i];
+        } else if (a == "--ple" && i + 1 < argc) {
+            ple_gguf_path = argv[++i];
         } else if (a == "--ple-bf16" && i + 1 < argc) {
             ple_bf16_path = argv[++i];
         } else if (a == "-h" || a == "--help") {
@@ -140,6 +153,10 @@ int main(int argc, char ** argv) {
 
     if (self_test) {
         return run_wtile_self_test() ? 0 : 1;
+    }
+
+    if (test_wtile) {
+        return run_wtile_gpu_self_test() ? 0 : 1;
     }
 
     if (probe_only) {
@@ -166,6 +183,10 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (!ctx_explicit && model_path.find("Custom-Q6Q4") != std::string::npos) {
+        max_ctx = 176128;
+    }
+
     std::string loaded_api_key;
     if (serve_mode && !api_key_file.empty()) {
         if (!read_key_file(api_key_file, loaded_api_key)) {
@@ -173,14 +194,16 @@ int main(int argc, char ** argv) {
         }
     }
 
-    int dev_count = 0;
-    hipError_t dev_err = hipGetDeviceCount(&dev_count);
-    if (dev_err != hipSuccess || dev_count < 2) {
-        std::fprintf(stderr,
-            "Error: qwen4-35b-hip requires 2 HIP GPUs (found %d, hipError=%s).\n"
-            "This engine implements a fixed 2-GPU BIA-TP split (Device 0 + Device 1).\n",
-            dev_count, hipGetErrorString(dev_err));
-        return 1;
+    if (!test_chat) {
+        int dev_count = 0;
+        hipError_t dev_err = hipGetDeviceCount(&dev_count);
+        if (dev_err != hipSuccess || dev_count < 2) {
+            std::fprintf(stderr,
+                "Error: qwen4-35b-hip requires 2 HIP GPUs (found %d, hipError=%s).\n"
+                "This engine implements a fixed 2-GPU BIA-TP split (Device 0 + Device 1).\n",
+                dev_count, hipGetErrorString(dev_err));
+            return 1;
+        }
     }
 
     GgufFile gguf;
@@ -188,11 +211,19 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Failed to open GGUF: %s\n", model_path.c_str());
         return 1;
     }
+    if (!ple_gguf_path.empty() && !gguf.add_extra_shard(ple_gguf_path)) {
+        std::fprintf(stderr, "Failed to open external PLE GGUF: %s\n", ple_gguf_path.c_str());
+        return 1;
+    }
 
     Tokenizer tok;
     if (!tok.load(gguf)) {
         std::fprintf(stderr, "Failed to load tokenizer from GGUF\n");
         return 1;
+    }
+
+    if (test_chat) {
+        return run_chat_codec_self_test(tok) ? 0 : 1;
     }
 
     SplitPlan plan;
@@ -248,14 +279,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    std::string text = prompt;
+    std::vector<int32_t> prompt_ids;
     if (chat_mode) {
         ChatMessage um;
         um.role    = "user";
         um.content = prompt;
-        text = tok.format_chat({ um }, true, !no_think);
+        prompt_ids = tok.encode_chat({ um }, true, !no_think);
+    } else {
+        prompt_ids = tok.encode(prompt, true);
     }
-    auto prompt_ids = tok.encode(text, true);
     std::fprintf(stderr, "Prompt tokens: %zu\n", prompt_ids.size());
 
     SamplingParams sp;

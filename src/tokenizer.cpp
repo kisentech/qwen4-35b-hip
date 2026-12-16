@@ -304,11 +304,21 @@ bool Tokenizer::load(const GgufFile & gguf) {
         merge_ranks_[merges[i]] = static_cast<int32_t>(i);
     }
 
-    eos_id_       = static_cast<int32_t>(gguf.get_u32("tokenizer.ggml.eos_token_id", 248046));
-    endoftext_id_ = static_cast<int32_t>(gguf.get_u32("tokenizer.ggml.bos_token_id", 248044));
-    if (auto it = token_to_id_.find("<|im_start|>"); it != token_to_id_.end()) im_start_id_ = it->second;
-    if (auto it = token_to_id_.find("<|im_end|>");   it != token_to_id_.end()) im_end_id_   = it->second;
-    if (auto it = token_to_id_.find("<|endoftext|>"); it != token_to_id_.end()) endoftext_id_ = it->second;
+    eos_id_             = static_cast<int32_t>(gguf.get_u32("tokenizer.ggml.eos_token_id", 248046));
+    endoftext_id_       = static_cast<int32_t>(gguf.get_u32("tokenizer.ggml.bos_token_id", 248044));
+    im_start_id_        = -1;
+    im_end_id_          = eos_id_;
+    think_start_id_     = -1;
+    think_end_id_       = -1;
+    tool_call_start_id_ = -1;
+    tool_call_end_id_   = -1;
+    if (auto it = token_to_id_.find("<|im_start|>"); it != token_to_id_.end()) im_start_id_        = it->second;
+    if (auto it = token_to_id_.find("<|im_end|>");   it != token_to_id_.end()) im_end_id_          = it->second;
+    if (auto it = token_to_id_.find("<|endoftext|>"); it != token_to_id_.end()) endoftext_id_      = it->second;
+    if (auto it = token_to_id_.find("<think>");      it != token_to_id_.end()) think_start_id_     = it->second;
+    if (auto it = token_to_id_.find("</think>");     it != token_to_id_.end()) think_end_id_       = it->second;
+    if (auto it = token_to_id_.find("<tool_call>");  it != token_to_id_.end()) tool_call_start_id_ = it->second;
+    if (auto it = token_to_id_.find("</tool_call>"); it != token_to_id_.end()) tool_call_end_id_   = it->second;
 
     const std::string pre_type = gguf.get_str("tokenizer.ggml.pre", "");
     ignore_merges_ = (pre_type == "qwen4");
@@ -465,31 +475,8 @@ std::string resolve_qwen4_effort(bool enable_thinking, const std::string & req_e
     return "high"; // Qwen4 default (also maps "medium" or empty -> "high")
 }
 
-} // namespace
-
-std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages,
-                                   const ChatTemplateOptions & opts) const {
-    std::string out;
-
-    // 1. Qwen4 always emits a leading system block with reasoning effort and optional tools
-    const std::string effort = resolve_qwen4_effort(opts.enable_thinking, opts.reasoning_effort);
-    out += "<|im_start|>system\nReasoning effort is set to ";
-    out += effort;
-    out += ".";
-    if (!opts.tools_json.empty()) {
-        out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
-        for (const auto & tj : opts.tools_json) {
-            out += tj;
-            out += "\n";
-        }
-        out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
-               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
-               "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
-    }
-    out += "<|im_end|>\n";
-
-    // 2. Reorder consecutive tool-result runs to match the preceding assistant's tool_calls order
+// Reorder consecutive tool-result runs to match the preceding assistant's tool_calls order.
+std::vector<const ChatMessage *> order_chat_messages(const std::vector<ChatMessage> & messages) {
     std::vector<const ChatMessage *> ordered;
     ordered.reserve(messages.size());
     std::vector<std::string> call_ids;
@@ -532,6 +519,57 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages,
         }
     }
     flush_pending();
+    return ordered;
+}
+
+void append_tool_call_body(std::string & out, const ToolCall & tc) {
+    out += "\n<function=";
+    out += tc.name;
+    out += ">\n";
+
+    Json args_obj;
+    if (!tc.arguments_json.empty() && Json::parse(tc.arguments_json, args_obj) && args_obj.is_object()) {
+        for (const auto & kv : args_obj.as_object()) {
+            out += "<parameter=";
+            out += kv.first;
+            out += ">\n";
+            if (kv.second.is_string()) {
+                out += kv.second.as_string();
+            } else {
+                out += kv.second.dump();
+            }
+            out += "\n</parameter>\n";
+        }
+    }
+    out += "</function>\n";
+}
+
+} // namespace
+
+std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages,
+                                   const ChatTemplateOptions & opts) const {
+    std::string out;
+
+    // 1. Qwen4 always emits a leading system block with reasoning effort and optional tools
+    const std::string effort = resolve_qwen4_effort(opts.enable_thinking, opts.reasoning_effort);
+    out += "<|im_start|>system\nReasoning effort is set to ";
+    out += effort;
+    out += ".";
+    if (!opts.tools_json.empty()) {
+        out += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const auto & tj : opts.tools_json) {
+            out += tj;
+            out += "\n";
+        }
+        out += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n"
+               "{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+    }
+    out += "<|im_end|>\n";
+
+    // 2. Reorder consecutive tool-result runs to match the preceding assistant's tool_calls order
+    const auto ordered = order_chat_messages(messages);
 
     // 3. Find last user message index for preserve_thinking=false
     int64_t last_user = -1;
@@ -573,25 +611,9 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages,
             out += content;
 
             for (const auto & tc : m.tool_calls) {
-                out += "<tool_call>\n<function=";
-                out += tc.name;
-                out += ">\n";
-
-                Json args_obj;
-                if (!tc.arguments_json.empty() && Json::parse(tc.arguments_json, args_obj) && args_obj.is_object()) {
-                    for (const auto & kv : args_obj.as_object()) {
-                        out += "<parameter=";
-                        out += kv.first;
-                        out += ">\n";
-                        if (kv.second.is_string()) {
-                            out += kv.second.as_string();
-                        } else {
-                            out += kv.second.dump();
-                        }
-                        out += "\n</parameter>\n";
-                    }
-                }
-                out += "</function>\n</tool_call>";
+                out += "<tool_call>";
+                append_tool_call_body(out, tc);
+                out += "</tool_call>";
             }
             out += "<|im_end|>\n";
         } else if (role == "tool") {
@@ -626,6 +648,144 @@ std::string Tokenizer::format_chat(const std::vector<ChatMessage> & messages,
     opts.enable_thinking       = enable_thinking;
     opts.reasoning_effort      = enable_thinking ? "high" : "off";
     return format_chat(messages, opts);
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMessage> & messages,
+                                            const ChatTemplateOptions & opts) const {
+    std::vector<int32_t> ids;
+    std::string plain_buf;
+
+    auto flush_plain = [&]() {
+        if (plain_buf.empty()) return;
+        const auto chunks = pretokenize(plain_buf);
+        for (const auto & ch : chunks) {
+            bpe_encode_chunk(ch, ids);
+        }
+        plain_buf.clear();
+    };
+
+    auto emit_special = [&](int32_t id, const char * fallback) {
+        if (id >= 0) {
+            flush_plain();
+            ids.push_back(id);
+        } else {
+            plain_buf += fallback;
+        }
+    };
+
+    // 1. Leading system block with reasoning effort and optional tools
+    const std::string effort = resolve_qwen4_effort(opts.enable_thinking, opts.reasoning_effort);
+    emit_special(im_start_id_, "<|im_start|>");
+    plain_buf += "system\nReasoning effort is set to ";
+    plain_buf += effort;
+    plain_buf += ".";
+    if (!opts.tools_json.empty()) {
+        plain_buf += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                     "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const auto & tj : opts.tools_json) {
+            plain_buf += tj;
+            plain_buf += "\n";
+        }
+        plain_buf += "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+        emit_special(tool_call_start_id_, "<tool_call>");
+        plain_buf += "\n<function={function-name}>\n<parameter={parameter-name}>\n"
+                     "{parameter-value}\n</parameter>\n</function>\n";
+        emit_special(tool_call_end_id_, "</tool_call>");
+    }
+    emit_special(im_end_id_, "<|im_end|>");
+    plain_buf += "\n";
+
+    // 2. Reorder consecutive tool-result runs to match the preceding assistant's tool_calls order
+    const auto ordered = order_chat_messages(messages);
+
+    // 3. Find last user message index for preserve_thinking=false
+    int64_t last_user = -1;
+    if (!opts.preserve_thinking) {
+        for (size_t i = 0; i < ordered.size(); ++i) {
+            if (ordered[i]->role == "user") last_user = static_cast<int64_t>(i);
+        }
+    }
+
+    // 4. Encode messages directly to token IDs; user/tool/assistant text never parses special tokens
+    for (size_t i = 0; i < ordered.size(); ++i) {
+        const auto & m = *ordered[i];
+        std::string role = (m.role == "developer") ? "system" : m.role;
+
+        if (role == "system" || role == "user") {
+            emit_special(im_start_id_, "<|im_start|>");
+            plain_buf += role;
+            plain_buf += "\n";
+            plain_buf += m.content;
+            emit_special(im_end_id_, "<|im_end|>");
+            plain_buf += "\n";
+        } else if (role == "assistant") {
+            std::string reasoning = trim_ws(m.reasoning_content);
+            std::string content   = trim_ws(m.content);
+
+            if (reasoning.empty() && content.compare(0, 7, "<think>") == 0) {
+                size_t end_think = content.find("</think>");
+                if (end_think != std::string::npos) {
+                    reasoning = trim_ws(content.substr(7, end_think - 7));
+                    content   = trim_ws(content.substr(end_think + 8));
+                }
+            }
+            if (!opts.preserve_thinking && static_cast<int64_t>(i) < last_user) {
+                reasoning.clear();
+            }
+
+            emit_special(im_start_id_, "<|im_start|>");
+            plain_buf += "assistant\n";
+            emit_special(think_start_id_, "<think>");
+            plain_buf += reasoning;
+            emit_special(think_end_id_, "</think>");
+            plain_buf += content;
+
+            for (const auto & tc : m.tool_calls) {
+                emit_special(tool_call_start_id_, "<tool_call>");
+                append_tool_call_body(plain_buf, tc);
+                emit_special(tool_call_end_id_, "</tool_call>");
+            }
+            emit_special(im_end_id_, "<|im_end|>");
+            plain_buf += "\n";
+        } else if (role == "tool") {
+            emit_special(im_start_id_, "<|im_start|>");
+            plain_buf += "tool\n";
+            plain_buf += m.content;
+            plain_buf += "\n";
+            emit_special(im_end_id_, "<|im_end|>");
+            plain_buf += "\n";
+        } else {
+            emit_special(im_start_id_, "<|im_start|>");
+            plain_buf += role;
+            plain_buf += "\n";
+            plain_buf += m.content;
+            emit_special(im_end_id_, "<|im_end|>");
+            plain_buf += "\n";
+        }
+    }
+
+    // 5. Generation prompt
+    if (opts.add_generation_prompt) {
+        emit_special(im_start_id_, "<|im_start|>");
+        plain_buf += "assistant\n";
+        emit_special(think_start_id_, "<think>");
+        if (effort == "off") {
+            emit_special(think_end_id_, "</think>");
+        }
+    }
+
+    flush_plain();
+    return ids;
+}
+
+std::vector<int32_t> Tokenizer::encode_chat(const std::vector<ChatMessage> & messages,
+                                            bool add_generation_prompt,
+                                            bool enable_thinking) const {
+    ChatTemplateOptions opts;
+    opts.add_generation_prompt = add_generation_prompt;
+    opts.enable_thinking       = enable_thinking;
+    opts.reasoning_effort      = enable_thinking ? "high" : "off";
+    return encode_chat(messages, opts);
 }
 
 } // namespace qwen4

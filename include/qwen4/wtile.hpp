@@ -62,19 +62,46 @@ struct alignas(16) WTileQ5 {
 };
 static_assert(sizeof(WTileQ5) == 352, "WTileQ5 must be 352 bytes");
 
+// Q4_K -> WTileQ4K: 288 bytes per 16x32 tile + side half2 dm_super[row_tiles * 16 * (cols/256)]
+// Total = 296 bytes / 512 weights (+2.8% vs block_q4_K, 100% aligned, zero scale bit-twiddling!)
+// Inside each lane (kh*16 + r), 16 unsigned 4-bit weights u4[0..15]:
+//   ql[lane][0]: low4 of u4[0..3] in bits 0..3, low4 of u4[4..7] in bits 4..7
+//   ql[lane][1]: low4 of u4[8..11] in bits 0..3, low4 of u4[12..15] in bits 4..7
+//   sc[r]:       uint8 6-bit scale for 32-col sub-block
+//   m[r]:        uint8 6-bit min for 32-col sub-block
+struct alignas(16) WTileQ4K {
+    uint32_t ql[32][2]; // 256 bytes (uint2 coalesced per lane)
+    uint8_t  sc[16];    //  16 bytes
+    uint8_t  m[16];     //  16 bytes
+};
+static_assert(sizeof(WTileQ4K) == 288, "WTileQ4K must be 288 bytes");
+
+// Q4_0 -> WTileQ4_0: 288 bytes per 16x32 tile (0.0% VRAM overhead vs block_q4_0, zero super_scale!)
+// Inside each lane (kh*16 + r), 16 unsigned 4-bit weights u4[0..15] (val = (u4 - 8) * d):
+//   qs[lane][0]: low4 of u4[0..3] in bits 0..3, low4 of u4[4..7] in bits 4..7
+//   qs[lane][1]: low4 of u4[8..11] in bits 0..3, low4 of u4[12..15] in bits 4..7
+//   d[r]:        FP16 scale per row
+struct alignas(16) WTileQ4_0 {
+    uint32_t qs[32][2]; // 256 bytes (uint2 coalesced per lane)
+    __half   d[16];     //  32 bytes (FP16 scale per row)
+};
+static_assert(sizeof(WTileQ4_0) == 288, "WTileQ4_0 must be 288 bytes");
+
 enum class WTileKind : uint8_t {
-    RAW_F32  = 0,
-    RAW_F16  = 1,
-    RAW_BF16 = 2,
-    RAW_Q6_K = 3, // Used only for token_embd row lookup
-    TILE_Q8  = 4,
-    TILE_Q6  = 5,
-    TILE_Q5  = 6,
+    RAW_F32   = 0,
+    RAW_F16   = 1,
+    RAW_BF16  = 2,
+    RAW_Q6_K  = 3, // Used only for token_embd row lookup
+    TILE_Q8   = 4,
+    TILE_Q6   = 5,
+    TILE_Q5   = 6,
+    TILE_Q4K  = 7,
+    TILE_Q4_0 = 8,
 };
 
 struct WTileMatrix {
-    void *    tiles       = nullptr; // Device pointer to WTileQ8 / WTileQ6 / WTileQ5 array
-    void *    super_scale = nullptr; // Device pointer to __half (Q6) or __half2 (Q5), nullptr for Q8
+    void *    tiles       = nullptr; // Device pointer to WTileQ8 / WTileQ6 / WTileQ5 / WTileQ4K / WTileQ4_0 array
+    void *    super_scale = nullptr; // Device pointer to __half (Q6) or __half2 (Q5/Q4K), nullptr for Q8/Q4_0
     WTileKind kind        = WTileKind::TILE_Q8;
     int32_t   rows        = 0;       // Logical output rows
     int32_t   rows_pad    = 0;       // Padded to multiple of 16
@@ -138,7 +165,10 @@ PackedHostBuffer repack_moe_3d_to_wtile(const uint8_t * primary_data,
 // CPU reference dequantization of a packed WTile buffer into row-major FP32 [rows, cols] (for unit testing).
 void dequantize_wtile_cpu(const PackedHostBuffer & buf, float * out_f32, int32_t expert_idx = 0);
 
-// Self-test comparing WTileQ8 / WTileQ6 / WTileQ5 against raw GGUF block dequantization.
+// Self-test comparing WTileQ8 / WTileQ6 / WTileQ5 / WTileQ4K / WTileQ4_0 against raw GGUF block dequantization.
 bool run_wtile_self_test();
+
+// GPU self-test verifying WTileQ4K & WTileQ4_0 GEMV/Split-K/K4/WMMA/MoE/SharedExp kernels on all visible GPUs.
+bool run_wtile_gpu_self_test();
 
 } // namespace qwen4

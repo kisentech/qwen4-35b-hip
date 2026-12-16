@@ -5,9 +5,16 @@
 
 namespace qwen4 {
 
+constexpr int QK4_0 = 32;
 constexpr int QK5_1 = 32;
 constexpr int QK8_0 = 32;
 constexpr int QK_K  = 256;
+
+struct block_q4_0 {
+    __half  d;
+    uint8_t qs[QK4_0 / 2]; // nibbles: low = [0..15], high = [16..31], val = (q - 8) * d
+};
+static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
 
 struct block_q5_1 {
     uint16_t d;             // fp16 delta
@@ -30,6 +37,14 @@ struct block_q8_1 {
     int8_t qs[QK8_0];
 };
 static_assert(sizeof(block_q8_1) == 40, "block_q8_1 must be 40 bytes");
+
+struct block_q4_K {
+    __half  d;
+    __half  dmin;
+    uint8_t scales[12];
+    uint8_t qs[QK_K / 2];   // 128 bytes
+};
+static_assert(sizeof(block_q4_K) == 144, "block_q4_K must be 144 bytes");
 
 struct block_q5_K {
     __half  d;
