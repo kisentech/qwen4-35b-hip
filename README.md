@@ -2,7 +2,18 @@
 
 > [日本語版 README はこちら (README.ja.md)](README.ja.md)
 
-A dedicated inference engine tailored to **Qwen4-35B-A3B** and my local LLM server.
+A dedicated inference engine tailored to **Qwen4-35B-A3B** and my heterogeneous dual-GPU local LLM server.
+
+> **Scope & Positioning**: This repository is a **research / reference implementation** demonstrating heterogeneous AMD RDNA3/4 tensor parallelism on a specific 2-GPU setup (`RX 7800 XT` + `RX 9060 XT`) and model architecture (`qwen4exp`: 40 layers, 256 experts, HC 4, PLE layer 1). The 2-GPU split (`SplitPlan` in `include/qwen4/config.hpp`) and model constants are hardcoded, so it will **not** run out-of-the-box on single-GPU systems or arbitrary hardware/model configurations.
+
+---
+
+## Architecture Overview (Why ~2× Faster)
+
+- **RDNA3/4 Wave32 Native Weight Tiles (`include/qwen4/wtile.hpp`)**: Repacks GGUF `Q8_0` / `Q6_K` / `Q5_K` matrices into `16×32` tiles (`WTileQ8` / `WTileQ6` / `WTileQ5`) mapped directly to Wave32 lanes for 100% coalesced K-dimension streaming and minimal dequantization bit-twiddling.
+- **Bandwidth-Imbalance-Aware Tensor Parallelism — BIA-TP (`include/qwen4/config.hpp`)**: Splits SSM heads (`10:6`), vocabulary rows (`158976:89344`), and expert FFN slices across both GPUs to match their memory bandwidth rather than alternating layer-by-layer.
+- **Coherent Mapped Host-Memory AllReduce / Broadcast**: Exchanges activations between GPUs through `hipHostMallocMapped | hipHostMallocCoherent` buffers with lightweight sequence flags, avoiding PCIe P2P / RCCL overhead on mixed RDNA3/4 + PCIe Gen3 x4 hardware.
+- **Static Dual-GPU HIP Graphs & 4-Slot MTP Rollback**: Captures decode, MTP draft, and catch-up paths into static dual-GPU HIP Graphs to eliminate host launch overhead, backed by a 4-slot state ring for speculative MTP verification and rollback.
 
 ---
 
@@ -22,6 +33,8 @@ A dedicated inference engine tailored to **Qwen4-35B-A3B** and my local LLM serv
 
 ## Inference Speed (vs `llama.cpp`)
 
+> **Comparison Premise**: `llama.cpp` is measured with `-sm layer` (pipeline/layer split where one GPU idles while the other computes) and `GGML_CUDA_DISABLE_GRAPHS=1` as the stable general-purpose baseline on this heterogeneous RDNA3/4 + PCIe Gen3 x4 machine. `qwen4-35b-hip` uses dedicated BIA-TP + static dual-GPU HIP Graphs. The ~2× decode speedup therefore reflects the end-to-end gain of a hardware-tailored TP + HIP Graph engine over a generic layer-split baseline under these constraints, rather than a kernel-only comparison under identical parallelism.
+
 ### Benchmark Tool
 
 [Custom benchmark script](bench/compare_speed.py)
@@ -32,11 +45,11 @@ A dedicated inference engine tailored to **Qwen4-35B-A3B** and my local LLM serv
 ```sh
 # UD-Q5_K_XL (100% VRAM resident)
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host 0.0.0.0 --port 8080
+  --ctx 131072 --mtp 2 --host 127.0.0.1 --port 8080
 
 # UD-Q6_K_XL (host RAM MoE offload)
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host-moe-layers 4 --host 0.0.0.0 --port 8080
+  --ctx 131072 --mtp 2 --host-moe-layers 4 --host 127.0.0.1 --port 8080
 ```
 
 **llama.cpp CMake build flags**:
@@ -110,6 +123,9 @@ cmake --build build -j $(nproc)
 ## Usage
 
 ```sh
+# 0. Run CPU self-test for WTileQ8 / WTileQ6 / WTileQ5 repack equivalence
+./build/qwen4-35b-hip --self-test
+
 # 1. Probe GPUs & inspect split GGUF
 ./build/qwen4-35b-hip --probe /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf
 
@@ -118,25 +134,33 @@ cmake --build build -j $(nproc)
   --chat --no-think --prompt "Explain quicksort in 3 lines." --gen 128 --temp 0
 
 # 3. OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions, /v1/completions)
+# Defaults to --host 127.0.0.1 (localhost only)
 # UD-Q5_K_XL, 100% VRAM resident
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --host 0.0.0.0 --port 8080 --ctx 131072 --mtp 2
+  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2
 
 # UD-Q6_K_XL, 131K context via 4-layer host RAM MoE offload
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
-  --host 0.0.0.0 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
+  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
 # Optional: --api-key-file api.key
 ```
 
-### Reproducing the Benchmarks
+> **Server Security Note**: `src/server.cpp` is a minimal single-threaded sequential HTTP server without TLS and with permissive CORS (`Access-Control-Allow-Origin: *`), a 30 s client receive timeout, and a 64 MiB request body cap. Keep `--host 127.0.0.1` by default; only pass `--host 0.0.0.0` on a trusted LAN / VPN or behind a TLS-terminating reverse proxy, and pair it with `--api-key-file`.
+
+### Reproducing the Benchmarks & Quality Checks
 
 ```sh
+# WTile dequantization self-test (Q8_0 / Q6_K / Q5_K vs raw GGUF reference, CPU-only)
+./build/qwen4-35b-hip --self-test
+
 # Speed benchmark (works against both qwen4-35b-hip and llama-server)
 python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url http://127.0.0.1:8080
 
-# Quality benchmark (greedy, 50K NIAH, tool calling, 20 Python coding tasks)
+# Quality benchmark (greedy, 50K NIAH, tool calling, 20 Python coding tasks in subprocess)
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
 ```
+
+> **Quality Verification Note**: `--self-test` verifies `WTileQ8` / `WTileQ6` / `WTileQ5` repacking against raw GGUF block dequantization, and `bench/compare_quality.py` checks end-to-end greedy outputs, 50K NIAH, tool calling, and 20 Python coding tasks (executed in a 5 s-timeout child subprocess, not a full OS sandbox). Full Perplexity (PPL) / logit-difference benchmarks against `llama.cpp` are not yet published here.
 
 ---
 
