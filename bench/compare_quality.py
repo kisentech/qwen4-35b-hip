@@ -10,12 +10,19 @@ Runs 4 deterministic (temperature=0) evaluations over /v1/chat/completions:
 
 Usage:
   python3 bench/compare_quality.py --label "qwen4-35b-hip v2" [--base-url http://127.0.0.1:8080] [--api-key-file api.key] [--save out.json]
+
+Security note:
+  Suite 4 executes model-generated Python code in a child Python subprocess with a 5s timeout,
+  which prevents infinite loops and process-state corruption but is NOT a full OS sandbox.
+  Run only against trusted local models / environments.
 """
 import argparse
 import json
 import os
 import pathlib
 import re
+import subprocess
+import sys
 import time
 import urllib.request
 
@@ -287,11 +294,22 @@ def run_coding_suite(base_url, api_key):
         code = extract_python_code(ans)
         ok = False
         err = ""
-        ns = {}
+        script = f"{code}\n\n{tests}\n"
         try:
-            exec(code, ns)
-            exec(tests, ns)
-            ok = True
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                ok = True
+            else:
+                lines = [l for l in (proc.stderr or proc.stdout).strip().splitlines() if l.strip()]
+                err = lines[-1] if lines else f"exit code {proc.returncode}"
+        except subprocess.TimeoutExpired:
+            err = "TimeoutExpired: exceeded 5s"
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
         if ok:
