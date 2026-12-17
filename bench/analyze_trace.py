@@ -110,7 +110,7 @@ def mode_decode(agents, names, args):
         if not steps:
             print(f"\n===== {label(agent, names)}: no complete decode steps found =====")
             continue
-        use = steps[-(args.steps + 1):-1] if len(steps) > args.steps else steps
+        use = (steps[:-1] or steps)[-args.steps:]
         n = len(use)
         agg = collections.OrderedDict()
         span = busy = gap_ar = gap_other = 0

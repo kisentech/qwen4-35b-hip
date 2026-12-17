@@ -76,7 +76,7 @@ def build_prompts():
             "block. The bandwidth of the slower card decides how the work is divided. ")
     for n_words in (650, 1100, 1600):
         words = (para * 200).split()
-        p.append("Summarise the following text in one word.\n\n" + " ".join(words[:n_words]))
+        p.append(f"Summarise the following {n_words}-word text in one word.\n\n" + " ".join(words[:n_words]))
     return p
 
 

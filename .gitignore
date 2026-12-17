@@ -11,3 +11,4 @@ api.key
 bench/*.json
 __pycache__/
 *.pyc
+PLAN-SPEEDUP.md

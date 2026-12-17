@@ -1066,7 +1066,9 @@ __global__ void k_ssm_pre_gdn_parallel(const float * __restrict__ qkvz_ba,
             st[c * 3 + 1] = x[c + total_stride];
             st[c * 3 + 2] = x[c + 2 * total_stride];
         }
-        if (threadIdx.x == 0) *arrival = 0;
+        if (threadIdx.x == 0) {
+            __hip_atomic_store(arrival, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
     }
 }
 
@@ -2456,9 +2458,10 @@ k_argmax_f32(const float * __restrict__ logits,
                 const ArgmaxResult & c = sc.parts[k];
                 if (c.val > wv || (c.val == wv && c.idx < wi)) { wv = c.val; wi = c.idx; }
             }
-            out[t]        = { wv, wi + vocab_offset };
-            sc.gmax       = wv;
-            sc.am_arrived = 0;
+            if (wi >= vocab_local) wi = 0;
+            out[t]  = { wv, wi + vocab_offset };
+            sc.gmax = wv;
+            __hip_atomic_store(&sc.am_arrived, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -2493,6 +2496,7 @@ k_topk_filter_f32(const float * __restrict__ logits,
     const float gmax   = sc.gmax;
     float       thresh = gmax - 10.0f;
     if (tid == 0) { s_over = 0; s_last = 0; }
+    __syncthreads();
 
     const bool row_aligned = (reinterpret_cast<uintptr_t>(lt) & 15u) == 0;
 
@@ -2587,9 +2591,9 @@ k_topk_filter_f32(const float * __restrict__ logits,
             total = s_cnt;
         }
         if (tid == 0) {
-            res.count     = (total <= static_cast<uint32_t>(kMaxTopKCands)) ? static_cast<int32_t>(total) : -1;
-            sc.tk_arrived = 0;
-            sc.tk_count   = 0;
+            res.count = (total <= static_cast<uint32_t>(kMaxTopKCands)) ? static_cast<int32_t>(total) : -1;
+            __hip_atomic_store(&sc.tk_arrived, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&sc.tk_count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -2908,8 +2912,14 @@ namespace {
 
 // Grid.x of the two vocab-shard passes: one block per tile of the row.
 int32_t lm_tiles(int32_t vocab_local) {
-    const int32_t tile = 4 * kLmTileFloat4;
-    return std::max<int32_t>(1, std::min<int32_t>(kLmMaxTiles, (vocab_local + tile - 1) / tile));
+    const int32_t tile  = 4 * kLmTileFloat4;
+    const int32_t tiles = std::max<int32_t>(1, (vocab_local + tile - 1) / tile);
+    if (tiles > kLmMaxTiles) {
+        std::fprintf(stderr, "lm_tiles: vocab_local=%d requires %d tiles (max %d)\n",
+                     vocab_local, tiles, kLmMaxTiles);
+        std::exit(1);
+    }
+    return tiles;
 }
 
 } // namespace

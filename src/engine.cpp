@@ -75,6 +75,7 @@ struct MtpDepthPolicy {
     // Depth of the next cycle. The first cycle runs the maximum so that there is a measurement.
     int begin_cycle(int max_depth, int current) {
         if (cycles < 1) return max_depth;
+        current = std::clamp(current, 1, max_depth);
         ++cycles;
         if (max_depth > 1 && cycles % kProbeEvery == 0) {
             do {
@@ -102,17 +103,19 @@ struct MtpDepthPolicy {
     }
 
     int choose(int max_depth, int current) const {
-        int    best  = current;
-        double rate  = tok_ema[current] / std::max(ms_ema[current], 1e-9);
+        current = std::clamp(current, 1, max_depth);
+        int    best      = current;
+        double cur_rate  = tok_ema[current] / std::max(ms_ema[current], 1e-9);
+        double best_rate = cur_rate;
         for (int d = 1; d <= max_depth; ++d) {
             if (ms_ema[d] <= 0.0) continue;
             const double r = tok_ema[d] / ms_ema[d];
-            if (r > rate * kSwitchGain) {
-                best = d;
-                rate = r;
+            if (r > best_rate) {
+                best      = d;
+                best_rate = r;
             }
         }
-        return best;
+        return (best != current && best_rate > cur_rate * kSwitchGain) ? best : current;
     }
 };
 
@@ -418,7 +421,6 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
     if (use_graphs_) {
         capture_graphs();
     }
-    pos_hint_ = -1;
     return true;
 }
 
@@ -837,6 +839,7 @@ void Engine::run_mtp_step_dev(int dev, int32_t batch, bool use_params_tokens, bo
 
 void Engine::capture_graphs() {
     destroy_graphs();
+    pos_hint_ = -1;
 
     for (int b = 1; b <= 4; ++b) {
         for (int dev = 0; dev < 2; ++dev) {
@@ -951,6 +954,7 @@ void Engine::forward_batch(const int32_t * tokens, int32_t batch, bool sync_all_
 
 void Engine::run_mtp_catchup_async(const int32_t * tokens, int32_t batch, int32_t start_mtp_pos) {
     if (!has_mtp() || batch <= 0 || batch > 3) return;
+    pos_hint_ = start_mtp_pos;
     StepParams sp{};
     sp.pos_start   = start_mtp_pos;
     sp.ar_seq_base = ar_seq_base_;
@@ -1631,6 +1635,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
             for (int d = 0; d < mtp_d; ++d) {
                 StepParams msp{};
                 msp.pos_start   = mtp_pos_ + d;
+                pos_hint_       = msp.pos_start;
                 msp.ar_seq_base = ar_seq_base_;
                 ar_seq_base_   += 8u;
                 msp.tokens[0]   = cur_mtp_tok;
