@@ -88,7 +88,7 @@ struct SplitPlan {
     std::array<int32_t, 2> attn_kv_heads = { 1, 1 };        // 50.0% : 50.0% (8 : 8 Q-heads, 0 KV dup)
     std::array<int32_t, 2> exp_ffn       = { 256, 256 };    // Intra-expert FFN split (multiples of 32; 256:256 or 288:224)
     std::array<int32_t, 2> vocab_rows    = { 158976, 89344 }; // 64.0% : 36.0% (multiples of 16)
-    bool                   shexp_on_gpu0   = true;            // 100% Shared Expert on GPU 0 (zero extra AR)
+    std::array<int32_t, 2> shexp_ffn     = { 256, 256 };      // Shared-expert FFN split (multiples of 32, sum=512; 512:0 = GPU 0 only)
     bool                   load_mtp        = true;
     int32_t                host_moe_layers = 0;               // Number of trunk MoE layers offloaded to mapped host RAM (GPU 1 Gen4 x16)
 
@@ -96,6 +96,7 @@ struct SplitPlan {
     int32_t attn_q_heads(int dev) const { return attn_kv_heads[dev] * 8; }
     int32_t vocab_offset(int dev) const { return dev == 0 ? 0 : vocab_rows[0]; }
     int32_t exp_ffn_offset(int dev) const { return dev == 0 ? 0 : exp_ffn[0]; }
+    int32_t shexp_ffn_offset(int dev) const { return dev == 0 ? 0 : shexp_ffn[0]; }
 };
 
 } // namespace qwen4

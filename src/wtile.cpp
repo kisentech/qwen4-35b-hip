@@ -1066,6 +1066,94 @@ bool run_wtile_gpu_self_test() {
                 }
             }
 
+            // A2. Deterministic Split-K partials + fused HC w_up bit-exact equivalence
+            for (int test_b : { 1, 3 }) {
+                for (bool has_inj : { true, false }) {
+                    const int32_t hc_rows = has_inj ? 260 : 256;
+                    const int32_t hc_cols = 2048;
+                    const int32_t up_rows = 512;
+                    const int32_t split_k = 8;
+                    const float   inv_hc  = 0.25f;
+
+                    auto raw_dn = make_raw_blocks(qtype, hc_rows, hc_cols, 1);
+                    auto raw_up = make_raw_blocks(qtype, up_rows, 256, 1);
+                    RepackSource rs_dn{}, rs_up{};
+                    rs_dn.data = raw_dn.data(); rs_dn.type = qtype; rs_dn.src_cols = hc_cols; rs_dn.src_rows = hc_rows;
+                    rs_up.data = raw_up.data(); rs_up.type = qtype; rs_up.src_cols = 256;     rs_up.src_rows = up_rows;
+                    auto wm_dn = upload_wtile(repack_2d_to_wtile({ rs_dn }, 4));
+                    auto wm_up = upload_wtile(repack_2d_to_wtile({ rs_up }, 4));
+
+                    std::vector<float> hx(static_cast<size_t>(test_b) * hc_cols);
+                    for (auto & v : hx) v = rand_f(1.0f);
+
+                    float * dx = nullptr, * d_part = nullptr, * d_inj = nullptr, * d_inj_ref = nullptr;
+                    float * d_y = nullptr, * d_y_ref = nullptr;
+                    void  * dxq = nullptr, * d_lo_q8 = nullptr;
+                    HIP_CHECK(hipMalloc(&dx, hx.size() * sizeof(float)));
+                    HIP_CHECK(hipMalloc(&dxq, static_cast<size_t>(test_b) * (hc_cols / QK8_0) * sizeof(block_q8_1)));
+                    HIP_CHECK(hipMalloc(&d_part, static_cast<size_t>(test_b) * split_k * hc_rows * sizeof(float)));
+                    HIP_CHECK(hipMalloc(&d_inj, static_cast<size_t>(test_b) * hc_rows * sizeof(float)));
+                    HIP_CHECK(hipMalloc(&d_inj_ref, static_cast<size_t>(test_b) * hc_rows * sizeof(float)));
+                    HIP_CHECK(hipMalloc(&d_lo_q8, static_cast<size_t>(test_b) * (256 / QK8_0) * sizeof(block_q8_1)));
+                    HIP_CHECK(hipMalloc(&d_y, static_cast<size_t>(test_b) * up_rows * sizeof(float)));
+                    HIP_CHECK(hipMalloc(&d_y_ref, static_cast<size_t>(test_b) * up_rows * sizeof(float)));
+                    HIP_CHECK(hipMemcpy(dx, hx.data(), hx.size() * sizeof(float), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemset(d_inj, 0, static_cast<size_t>(test_b) * hc_rows * sizeof(float)));
+
+                    launch_quantize_q8_1(dx, dxq, hc_cols, test_b, stream);
+                    launch_wtile_matmul_splitk_partials(wm_dn, dxq, d_part, split_k, test_b, stream);
+                    launch_wtile_hc_up_from_partials(wm_up, d_part, d_inj, d_y, hc_rows, has_inj, inv_hc, split_k, test_b, stream);
+                    HIP_CHECK(hipStreamSynchronize(stream));
+
+                    // Reference: reduce partials on CPU in fixed sk=0..split_k-1 order, then launch_hc_lo_silu_q8_1 + launch_wtile_matmul
+                    std::vector<float> h_part(static_cast<size_t>(test_b) * split_k * hc_rows);
+                    std::vector<float> h_lo(static_cast<size_t>(test_b) * hc_rows, 0.0f);
+                    HIP_CHECK(hipMemcpy(h_part.data(), d_part, h_part.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    for (int t = 0; t < test_b; ++t) {
+                        for (int r = 0; r < hc_rows; ++r) {
+                            float s = 0.0f;
+                            for (int sk = 0; sk < split_k; ++sk) {
+                                s += h_part[(static_cast<size_t>(t) * split_k + sk) * hc_rows + r];
+                            }
+                            h_lo[static_cast<size_t>(t) * hc_rows + r] = s;
+                        }
+                    }
+                    HIP_CHECK(hipMemcpy(d_inj_ref, h_lo.data(), h_lo.size() * sizeof(float), hipMemcpyHostToDevice));
+                    launch_hc_lo_silu_q8_1(d_inj_ref, d_lo_q8, hc_rows, 256, inv_hc, test_b, stream);
+                    launch_wtile_matmul(wm_up, d_lo_q8, d_y_ref, nullptr, test_b, stream);
+                    HIP_CHECK(hipStreamSynchronize(stream));
+
+                    std::vector<float> hy(static_cast<size_t>(test_b) * up_rows);
+                    std::vector<float> hy_ref(static_cast<size_t>(test_b) * up_rows);
+                    std::vector<float> hinj(static_cast<size_t>(test_b) * hc_rows);
+                    HIP_CHECK(hipMemcpy(hy.data(), d_y, hy.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    HIP_CHECK(hipMemcpy(hy_ref.data(), d_y_ref, hy_ref.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    HIP_CHECK(hipMemcpy(hinj.data(), d_inj, hinj.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+                    bool ok = (std::memcmp(hy.data(), hy_ref.data(), hy.size() * sizeof(float)) == 0);
+                    if (ok && has_inj) {
+                        for (int t = 0; t < test_b; ++t) {
+                            for (int c = 0; c < 4; ++c) {
+                                const size_t idx = static_cast<size_t>(t) * hc_rows + 256 + c;
+                                if (std::memcmp(&hinj[idx], &h_lo[idx], sizeof(float)) != 0) ok = false;
+                            }
+                        }
+                    }
+
+                    HIP_CHECK(hipFree(dx)); HIP_CHECK(hipFree(dxq)); HIP_CHECK(hipFree(d_part));
+                    HIP_CHECK(hipFree(d_inj)); HIP_CHECK(hipFree(d_inj_ref)); HIP_CHECK(hipFree(d_lo_q8));
+                    HIP_CHECK(hipFree(d_y)); HIP_CHECK(hipFree(d_y_ref));
+                    free_wtile(wm_dn); free_wtile(wm_up);
+
+                    if (!ok) {
+                        std::fprintf(stderr, "[wtile_gpu_test] FAIL dev=%d type=%s hc_up_partials B=%d inj=%d not bit-exact\n",
+                                     dev, ggml_type_name(qtype), test_b, has_inj ? 1 : 0);
+                        HIP_CHECK(hipStreamDestroy(stream));
+                        return false;
+                    }
+                }
+            }
+
             // B. MoE Decode + MoE Grouped Prefill WMMA + Shared Expert
             {
                 constexpr int32_t H = 512, FFN = 256, NEXP = 16, B_DEC = 2, B_PRE = 20;

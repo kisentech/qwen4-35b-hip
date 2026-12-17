@@ -11,8 +11,8 @@ A dedicated inference engine tailored to **Qwen4-35B-A3B** and my heterogeneous 
 ## Architecture Overview (Why ~2× Faster)
 
 - **RDNA3/4 Wave32 Native Weight Tiles (`include/qwen4/wtile.hpp`)**: Repacks GGUF `Q8_0` / `Q6_K` / `Q5_K` matrices into `16×32` tiles (`WTileQ8` / `WTileQ6` / `WTileQ5`) mapped directly to Wave32 lanes for 100% coalesced K-dimension streaming and minimal dequantization bit-twiddling.
-- **Bandwidth-Imbalance-Aware Tensor Parallelism — BIA-TP (`include/qwen4/config.hpp`)**: Splits SSM heads (`10:6`), vocabulary rows (`158976:89344`), and expert FFN slices across both GPUs to match their memory bandwidth rather than alternating layer-by-layer.
-- **Coherent Mapped Host-Memory AllReduce / Broadcast**: Exchanges activations between GPUs through `hipHostMallocMapped | hipHostMallocCoherent` buffers with lightweight sequence flags, avoiding PCIe P2P / RCCL overhead on mixed RDNA3/4 + PCIe Gen3 x4 hardware.
+- **Bandwidth-Imbalance-Aware Tensor Parallelism — BIA-TP (`include/qwen4/config.hpp`)**: Splits SSM heads (`10:6`), vocabulary rows (`158976:89344`), and shared/routed expert FFN slices across both GPUs to match their memory bandwidth rather than alternating layer-by-layer.
+- **Full-Duplex SDMA + Coherent Host-Memory Broadcast**: Exchanges activations between GPUs via double-buffered full-duplex SDMA (`hipMemcpyPeerAsync`) for AllReduce and coherent mapped host memory (`hipHostMallocMapped | hipHostMallocCoherent`) for Broadcast, avoiding PCIe P2P / RCCL overhead on mixed RDNA3/4 + PCIe Gen3 x4 hardware.
 - **Static Dual-GPU HIP Graphs & 4-Slot MTP Rollback**: Captures decode, MTP draft, and catch-up paths into static dual-GPU HIP Graphs to eliminate host launch overhead, backed by a 4-slot state ring for speculative MTP verification and rollback.
 
 ---
@@ -43,9 +43,9 @@ A dedicated inference engine tailored to **Qwen4-35B-A3B** and my heterogeneous 
 
 **qwen4-35b-hip**:
 ```sh
-# UD-Q5_K_XL (100% VRAM resident)
+# UD-Q5_K_XL (100% VRAM resident, adaptive MTP max 3)
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host 127.0.0.1 --port 8080
+  --ctx 131072 --host 127.0.0.1 --port 8080
 
 # UD-Q6_K_XL (host RAM MoE offload)
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
@@ -86,24 +86,26 @@ HSA_ENABLE_SDMA=1 GPU_PINNED_MIN_XFER_SIZE=1048576 GGML_CUDA_DISABLE_GRAPHS=1 \
   --temp 0.6 --top-p 0.95 --top-k 20 --min-p 0
 ```
 
-### Results (`n=5`, mean ± std)
+### Results (`qwen4-35b-hip` Tier 2: `n=2`, `llama.cpp` baseline: `n=5`, mean ± std)
 
 | Quant | Engine | pp 5.5K (t/s) | pp 37K (t/s) | Short tg (t/s) | 37K tg (t/s) | Cache Restore (ms) | Peak VRAM (GiB) | Min Free VRAM (7800 / 9060) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **UD-Q5_K_XL** | `llama.cpp` | 2026.9 ± 190.5 | 2031.2 ± 19.6 | 60.18 ± 0.57 | 53.38 ± 1.17 | 564.7 ± 3.2 | 31.71 | 192 / 9 MiB |
-| **UD-Q5_K_XL** | **`qwen4-35b-hip` (`host=0`)** | 1963.0 ± 0.9 | 1868.2 ± 1.6 | **123.65 ± 1.82** (**2.05×**) | **110.46 ± 1.35** (**2.07×**) | **232.0 ± 0.5** (**2.43×**) | **31.03** | **294 / 599 MiB** |
+| **UD-Q5_K_XL** | **`qwen4-35b-hip` (`host=0`)** | **2513.8 ± 4.1** (**1.24×**) | **2372.1 ± 3.8** (**1.17×**) | **137.41 ± 4.15** (**2.28×**) | **124.60 ± 3.58** (**2.33×**) | **193.2 ± 0.2** (**2.92×**) | **31.11** | **316 / 498 MiB** |
 | **UD-Q6_K_XL** | `llama.cpp` (5 RAM layers + MoE cache) | 1159.5 ± 70.5 | 1084.0 ± 1.9 | 58.65 ± 0.84 | 50.64 ± 0.60 | 690.7 ± 4.4 | 31.51 | 196 / 211 MiB |
-| **UD-Q6_K_XL** | **`qwen4-35b-hip` (`host=4`)** | **1554.2 ± 1.1** (**1.34×**) | **1503.1 ± 5.6** (**1.39×**) | **88.00 ± 0.77** (**1.50×**) | **79.91 ± 1.07** (**1.58×**) | **296.5 ± 3.8** (**2.33×**) | **30.76** | **497 / 676 MiB** |
+| **UD-Q6_K_XL** | **`qwen4-35b-hip` (`host=4`)** | **1884.6 ± 13.0** (**1.63×**) | **1794.2 ± 28.4** (**1.66×**) | **94.72 ± 0.16** (**1.61×**) | **89.03 ± 0.58** (**1.76×**) | **257.4 ± 0.4** (**2.68×**) | **30.84** | **517 / 573 MiB** |
 
-### Per-Task & Verify Steps/s Breakdown (`n=5`, mean ± std)
+> **UD-Q6_K_XL 100% VRAM resident (`--host-moe-layers 0`, `--ctx 40960`, max `73728`)**: `pp 5.5K = 2482.2 ± 7.4`, `pp 37K = 2353.8 ± 11.7`, `short tg = 133.03 ± 4.25`, `37K tg = 124.89 ± 1.39`, `cache restore = 194.5 ± 2.3 ms`.
+
+### Per-Task & Verify Steps/s Breakdown (mean ± std)
 
 | Quant | Metric | `llama.cpp` | **`qwen4-35b-hip`** | Speedup |
 | :--- | :--- | :---: | :---: | :---: |
-| **UD-Q5_K_XL** | Short `vsteps/s` (`prose / coding / fiction`) | 28.02 ± 0.04 (`55.0 / 75.9 / 49.6`) | **56.67 ± 0.08** (`113.6 / 154.7 / 102.6`) | **2.02×** |
-| **UD-Q5_K_XL** | 37K `vsteps/s` (`prose / coding / fiction`) | 24.40 ± 0.03 (`53.8 / 61.8 / 44.6`) | **52.52 ± 0.23** (`109.2 / 130.5 / 91.7`) | **2.15×** |
-| **UD-Q5_K_XL** | Decode without MTP (`MTP=0`, `B=1`) | 38.5 – 40.0 tok/s | **89.59 tok/s** (`11.16 ms/tok`) | **2.27×** |
-| **UD-Q6_K_XL** | Short `vsteps/s` (`prose / coding / fiction`) | 27.00 ± 0.16 (`54.2 / 72.4 / 49.4`) | **40.51 ± 0.02** (`82.3 / 108.8 / 72.9`) | **1.50×** |
-| **UD-Q6_K_XL** | 37K `vsteps/s` (`prose / coding / fiction`) | 23.42 ± 0.19 (`51.3 / 57.6 / 43.0`) | **38.18 ± 0.07** (`75.7 / 93.1 / 71.0`) | **1.63×** |
+| **UD-Q5_K_XL** | Short `vsteps/s` (`prose / coding / fiction` tg) | 28.02 ± 0.04 (`55.0 / 75.9 / 49.6`) | **64.88 ± 0.98** (`123.4 / 173.8 / 115.0`) | **2.32×** |
+| **UD-Q5_K_XL** | 37K `vsteps/s` (`prose / coding / fiction` tg) | 24.40 ± 0.03 (`53.8 / 61.8 / 44.6`) | **63.35 ± 4.63** (`113.9 / 144.4 / 115.6`) | **2.60×** |
+| **UD-Q5_K_XL** | Decode without MTP (`MTP=0`, `B=1`) | 38.5 – 40.0 tok/s | **105.76 tok/s** (`9.46 ms/tok`) | **2.68×** |
+| **UD-Q6_K_XL** | Short `vsteps/s` (`prose / coding / fiction` tg) | 27.00 ± 0.16 (`54.2 / 72.4 / 49.4`) | **48.69 ± 0.24** (`88.4 / 112.8 / 83.0`) | **1.80×** |
+| **UD-Q6_K_XL** | 37K `vsteps/s` (`prose / coding / fiction` tg) | 23.42 ± 0.19 (`51.3 / 57.6 / 43.0`) | **49.55 ± 0.12** (`88.7 / 97.4 / 81.0`) | **2.12×** |
 
 ---
 
@@ -135,11 +137,12 @@ cmake --build build -j $(nproc)
 
 # 3. OpenAI-compatible HTTP server (/health, /v1/models, /v1/chat/completions, /v1/completions)
 # Defaults to --host 127.0.0.1 (localhost only)
-# UD-Q5_K_XL, 100% VRAM resident
+# UD-Q5_K_XL, 100% VRAM resident (adaptive MTP max 3 by default)
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2
+  --host 127.0.0.1 --port 8080 --ctx 131072
 
 # UD-Q6_K_XL, 131K context via 4-layer host RAM MoE offload
+# (for 100% VRAM without offload, omit --host-moe-layers and use --ctx 65536; max 73728)
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
   --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
 # Optional: --api-key-file api.key
@@ -161,9 +164,9 @@ python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url ht
 # Quality benchmark (greedy, 50K NIAH, tool calling, 20 Python coding tasks in subprocess)
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
 
-# Numerics check for a code change. The engine is not bit-reproducible run to run (float atomics
-# in the split-K GEMV), so greedy answers are compared statistically: the previous build against
-# itself gives the noise floor, previous against new has to stay within it.
+# Numerics check for a code change. The engine is deterministic run to run (0/99 greedy
+# self-diff after removing float atomics in Tier 1); compare old_a.json vs old_b.json as a
+# sanity check and old_a.json vs new_a.json to measure any output drift.
 python3 bench/greedy_agreement.py collect --out old_a.json --base-url http://127.0.0.1:8080
 python3 bench/greedy_agreement.py collect --out old_b.json --base-url http://127.0.0.1:8080
 python3 bench/greedy_agreement.py collect --out new_a.json --base-url http://127.0.0.1:8080

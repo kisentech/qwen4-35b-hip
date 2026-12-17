@@ -162,6 +162,9 @@ void Engine::destroy() {
         hip_free_ptr(rt.d_params);
         hip_free_ptr(rt.d_tokens);
         hip_free_ptr(rt.d_arrival);
+        hip_free_ptr(rt.d_router_arrival);
+        hip_free_ptr(rt.d_gdn_arrival);
+        hip_free_ptr(rt.d_ar_local_flag);
         hip_free_ptr(rt.d_lm_scratch);
         hip_free_ptr(rt.k_cache);
         hip_free_ptr(rt.v_cache);
@@ -185,6 +188,7 @@ void Engine::destroy() {
         hip_free_ptr(rt.hc_xn);
         hip_free_void(rt.hc_xn_q8);
         hip_free_ptr(rt.hc_lo_inj);
+        hip_free_ptr(rt.hc_lo_partials);
         hip_free_void(rt.hc_lo_q8);
         hip_free_ptr(rt.hc_gate);
         hip_free_ptr(rt.cur);
@@ -196,6 +200,12 @@ void Engine::destroy() {
         hip_free_ptr(rt.ssm_beta);
         hip_free_ptr(rt.ssm_out);
         hip_free_void(rt.ssm_out_q8);
+        hip_free_ptr(rt.gdn_w_f16);
+        hip_free_ptr(rt.gdn_u_f16);
+        hip_free_ptr(rt.gdn_k_f16);
+        hip_free_ptr(rt.gdn_q_f16);
+        hip_free_ptr(rt.gdn_m_f16);
+        hip_free_ptr(rt.gdn_gc_last);
 
         hip_free_ptr(rt.attn_qkv);
         hip_free_ptr(rt.attn_q);
@@ -224,6 +234,7 @@ void Engine::destroy() {
         hip_free_ptr(rt.shexp_gate_up);
         hip_free_void(rt.shexp_h_q8);
         hip_free_ptr(rt.shexp_out);
+        hip_free_ptr(rt.shexp_gate);
 
         hip_free_ptr(rt.partial_f16);
         hip_free_ptr(rt.logits);
@@ -233,6 +244,15 @@ void Engine::destroy() {
         hip_free_void(rt.mtp_eh_q8);
         hip_free_ptr(rt.mtp_res_hc);
 
+        if (rt.ar_pack_ev) { (void)hipEventDestroy(rt.ar_pack_ev); rt.ar_pack_ev = nullptr; }
+        for (int i = 0; i < 4; ++i) {
+            if (rt.ar_tx_ev[i]) { (void)hipEventDestroy(rt.ar_tx_ev[i]); rt.ar_tx_ev[i] = nullptr; }
+        }
+        hip_free_ptr(rt.ar_local_pack);
+        if (rt.copy_stream) {
+            (void)hipStreamDestroy(rt.copy_stream);
+            rt.copy_stream = nullptr;
+        }
         if (rt.stream) {
             (void)hipStreamDestroy(rt.stream);
             rt.stream = nullptr;
@@ -253,11 +273,12 @@ void Engine::destroy() {
     weights_ = nullptr;
 }
 
-bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs) {
+bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs, bool use_ar_q4) {
     destroy();
     weights_    = &weights;
     max_ctx_    = ((max_ctx + 3) / 4) * 4;
     use_graphs_ = use_graphs;
+    use_ar_q4_  = use_ar_q4;
 
     const auto & plan = weights.plan();
     const size_t B    = static_cast<size_t>(kMaxBatch);
@@ -289,14 +310,21 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
         auto & rt = rt_[dev];
         rt.device_id = dev;
         HIP_CHECK(hipStreamCreateWithFlags(&rt.stream, hipStreamNonBlocking));
+        HIP_CHECK(hipStreamCreateWithFlags(&rt.copy_stream, hipStreamNonBlocking));
+        HIP_CHECK(hipEventCreateWithFlags(&rt.ar_pack_ev, hipEventDisableTiming));
+        for (int i = 0; i < 4; ++i) {
+            HIP_CHECK(hipEventCreateWithFlags(&rt.ar_tx_ev[i], hipEventDisableTiming));
+        }
+        rt.ar_local_pack = hip_alloc<uint8_t>(4ull * 2ull * 1024ull * 1024ull);
 
         rt.ssm_k_local   = plan.ssm_k_heads[dev];
         rt.ssm_v_local   = plan.ssm_v_heads(dev);
         rt.ssm_conv_dim  = 2 * rt.ssm_k_local * ModelConfig::kSsmStateSize + rt.ssm_v_local * ModelConfig::kSsmStateSize;
         rt.attn_q_local  = plan.attn_q_heads(dev);
         rt.attn_kv_local = plan.attn_kv_heads[dev];
-        rt.exp_ffn_local = plan.exp_ffn[dev];
-        rt.vocab_local   = plan.vocab_rows[dev];
+        rt.exp_ffn_local   = plan.exp_ffn[dev];
+        rt.shexp_ffn_local = plan.shexp_ffn[dev];
+        rt.vocab_local     = plan.vocab_rows[dev];
         rt.vocab_offset  = plan.vocab_offset(dev);
 
         rt.n_full_trunk   = 0;
@@ -314,6 +342,12 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
         rt.d_tokens = hip_alloc<int32_t>(B);
         rt.d_arrival = hip_alloc<int32_t>(1);
         HIP_CHECK(hipMemsetAsync(rt.d_arrival, 0, sizeof(int32_t), rt.stream));
+        rt.d_router_arrival = hip_alloc<int32_t>(4);
+        HIP_CHECK(hipMemsetAsync(rt.d_router_arrival, 0, 4 * sizeof(int32_t), rt.stream));
+        rt.d_gdn_arrival = hip_alloc<int32_t>(ModelConfig::kSsmNumVHeads);
+        HIP_CHECK(hipMemsetAsync(rt.d_gdn_arrival, 0, ModelConfig::kSsmNumVHeads * sizeof(int32_t), rt.stream));
+        rt.d_ar_local_flag = hip_alloc<uint32_t>(1);
+        HIP_CHECK(hipMemsetAsync(rt.d_ar_local_flag, 0, sizeof(uint32_t), rt.stream));
         rt.d_lm_scratch = hip_alloc<LmReduceScratch>(4);
         HIP_CHECK(hipMemsetAsync(rt.d_lm_scratch, 0, 4 * sizeof(LmReduceScratch), rt.stream));
 
@@ -349,10 +383,11 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
         rt.ple_gated     = hip_alloc<float>(B * ModelConfig::kHcDim);
         rt.ple_normed    = hip_alloc<float>(B * ModelConfig::kHcDim);
 
-        rt.hc_xn         = hip_alloc<float>(B * ModelConfig::kHcDim);
-        rt.hc_xn_q8      = hip_alloc_bytes(B * (ModelConfig::kHcDim / QK8_0) * sizeof(block_q8_1));
-        rt.hc_lo_inj     = hip_alloc<float>(B * (ModelConfig::kHcLowRank + ModelConfig::kHcCount));
-        rt.hc_lo_q8      = hip_alloc_bytes(B * (ModelConfig::kHcLowRank / QK8_0) * sizeof(block_q8_1));
+        rt.hc_xn          = hip_alloc<float>(B * ModelConfig::kHcDim);
+        rt.hc_xn_q8       = hip_alloc_bytes(B * (ModelConfig::kHcDim / QK8_0) * sizeof(block_q8_1));
+        rt.hc_lo_inj      = hip_alloc<float>(B * (ModelConfig::kHcLowRank + ModelConfig::kHcCount));
+        rt.hc_lo_partials = hip_alloc<float>(4ull * 8ull * (ModelConfig::kHcLowRank + ModelConfig::kHcCount));
+        rt.hc_lo_q8       = hip_alloc_bytes(B * (ModelConfig::kHcLowRank / QK8_0) * sizeof(block_q8_1));
         rt.hc_gate       = hip_alloc<float>(B * ModelConfig::kHcDim);
         rt.cur           = hip_alloc<float>(B * ModelConfig::kHiddenSize);
         rt.cur_q8        = hip_alloc_bytes(B * (ModelConfig::kHiddenSize / QK8_0) * sizeof(block_q8_1));
@@ -364,6 +399,13 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
         rt.ssm_beta      = hip_alloc<float>(B * rt.ssm_v_local);
         rt.ssm_out       = hip_alloc<float>(B * rt.ssm_v_local * ModelConfig::kSsmStateSize);
         rt.ssm_out_q8    = hip_alloc_bytes(B * (rt.ssm_v_local * ModelConfig::kSsmStateSize / QK8_0) * sizeof(block_q8_1));
+        const size_t gdn_max_chunks = (B + 15) / 16;
+        rt.gdn_w_f16     = hip_alloc<__half>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks * 16 * ModelConfig::kSsmStateSize);
+        rt.gdn_u_f16     = hip_alloc<__half>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks * 16 * ModelConfig::kSsmStateSize);
+        rt.gdn_k_f16     = hip_alloc<__half>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks * 16 * ModelConfig::kSsmStateSize);
+        rt.gdn_q_f16     = hip_alloc<__half>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks * 16 * ModelConfig::kSsmStateSize);
+        rt.gdn_m_f16     = hip_alloc<__half>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks * 16 * 16);
+        rt.gdn_gc_last   = hip_alloc<float>(static_cast<size_t>(rt.ssm_v_local) * gdn_max_chunks);
 
         const int32_t attn_qkv_rows = rt.attn_q_local * ModelConfig::kHeadDim * 2 + 2 * rt.attn_kv_local * ModelConfig::kHeadDim;
         rt.attn_qkv      = hip_alloc<float>(B * attn_qkv_rows);
@@ -391,10 +433,11 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
         rt.moe_hidden_q8     = hip_alloc_bytes(B * ModelConfig::kNumExpertsUsed * (moe_hidden_ffn / QK8_0) * sizeof(block_q8_1));
         rt.moe_down_slots    = hip_alloc<__half>(B * ModelConfig::kNumExpertsUsed * ModelConfig::kHiddenSize);
 
-        if (dev == 0 && plan.shexp_on_gpu0) {
-            rt.shexp_gate_up = hip_alloc<float>(B * 2 * ModelConfig::kSharedFFN);
-            rt.shexp_h_q8    = hip_alloc_bytes(B * (ModelConfig::kSharedFFN / QK8_0) * sizeof(block_q8_1));
+        if (rt.shexp_ffn_local > 0) {
+            rt.shexp_gate_up = hip_alloc<float>(B * 2 * rt.shexp_ffn_local);
+            rt.shexp_h_q8    = hip_alloc_bytes(B * (rt.shexp_ffn_local / QK8_0) * sizeof(block_q8_1));
             rt.shexp_out     = hip_alloc<float>(B * ModelConfig::kHiddenSize);
+            rt.shexp_gate    = hip_alloc<float>(B);
         }
 
         rt.partial_f16 = hip_alloc<__half>(B * ModelConfig::kHiddenSize);
@@ -564,27 +607,36 @@ int32_t Engine::try_restore_prefix(const std::vector<int32_t> & prompt) {
 // ============================================================================
 
 void Engine::run_hc_mix(int dev, const DeviceTensor & w_norm, const WTileMatrix & w_down_inj,
-                        const WTileMatrix & w_up, int32_t batch, bool has_inject, float * res_hc_in) {
+                        const WTileMatrix & w_up, int32_t batch, bool has_inject, float * res_hc_in,
+                        bool skip_rmsnorm) {
     auto & rt = rt_[dev];
     const float inv_hc = 1.0f / static_cast<float>(ModelConfig::kHcCount);
     const int32_t inj_stride = has_inject ? (ModelConfig::kHcLowRank + ModelConfig::kHcCount) : ModelConfig::kHcLowRank;
 
-    launch_hc_grouped_rmsnorm_q8_1(res_hc_in, static_cast<const float *>(w_norm.ptr),
-                                   rt.hc_xn, rt.hc_xn_q8,
-                                   ModelConfig::kHiddenSize, ModelConfig::kHcCount, ModelConfig::kRmsEps,
-                                   batch, rt.stream);
+    if (!skip_rmsnorm) {
+        launch_hc_grouped_rmsnorm_q8_1(res_hc_in, static_cast<const float *>(w_norm.ptr),
+                                       rt.hc_xn, rt.hc_xn_q8,
+                                       ModelConfig::kHiddenSize, ModelConfig::kHcCount, ModelConfig::kRmsEps,
+                                       batch, rt.stream);
+    }
 
-    launch_wtile_matmul(w_down_inj, rt.hc_xn_q8, rt.hc_lo_inj, nullptr, batch, rt.stream);
-
-    launch_hc_lo_silu_q8_1(rt.hc_lo_inj, rt.hc_lo_q8, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
-
-    launch_wtile_matmul(w_up, rt.hc_lo_q8, rt.hc_gate, nullptr, batch, rt.stream);
+    if (batch <= 4) {
+        constexpr int32_t kSplitK = 8;
+        launch_wtile_matmul_splitk_partials(w_down_inj, rt.hc_xn_q8, rt.hc_lo_partials, kSplitK, batch, rt.stream);
+        launch_wtile_hc_up_from_partials(w_up, rt.hc_lo_partials, rt.hc_lo_inj, rt.hc_gate,
+                                         inj_stride, has_inject, inv_hc, kSplitK, batch, rt.stream);
+    } else {
+        launch_wtile_matmul(w_down_inj, rt.hc_xn_q8, rt.hc_lo_inj, nullptr, batch, rt.stream);
+        launch_hc_lo_silu_q8_1(rt.hc_lo_inj, rt.hc_lo_q8, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
+        launch_wtile_matmul(w_up, rt.hc_lo_q8, rt.hc_gate, nullptr, batch, rt.stream);
+    }
 
     launch_hc_gate_mean_q8_1(rt.hc_xn, rt.hc_gate, rt.cur, rt.cur_q8,
                              ModelConfig::kHiddenSize, ModelConfig::kHcCount, batch, rt.stream);
 }
 
-void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t seq_off_base, bool is_mtp_block) {
+void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t seq_off_base, bool is_mtp_block,
+                       bool skip_attn_rmsnorm, const float * next_attn_hc_norm_w) {
     auto & rt = rt_[dev];
     const int peer = 1 - dev;
     const float inv_hc = 1.0f / static_cast<float>(ModelConfig::kHcCount);
@@ -608,7 +660,7 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
     }
 
     // 2. Attention Hyper-Connection pre-mix (replicated)
-    run_hc_mix(dev, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, batch, /*has_inject=*/true, res_hc_ptr);
+    run_hc_mix(dev, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up, batch, /*has_inject=*/true, res_hc_ptr, skip_attn_rmsnorm);
 
     // 3. Attention (Full QSA or Linear Gated DeltaNet) -> rt.partial_f16 [batch, 2048]
     if (lw.is_full_attn) {
@@ -680,6 +732,7 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                  rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta,
                                  rt.d_params, batch, rt.stream);
 
+        const GdnChunkScratch gdn_sc{ rt.gdn_w_f16, rt.gdn_u_f16, rt.gdn_k_f16, rt.gdn_q_f16, rt.gdn_m_f16, rt.gdn_gc_last };
         launch_gdn_decode_qwen4_slots(rt.ssm_conv_out,
                                       rt.attn_qkvz_ba, total_stride, z_offset,
                                       rt.ssm_gate, rt.ssm_beta,
@@ -687,28 +740,49 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                       rt.ssm_state_slots + ssm_layer_off, rt.ssm_slot_stride,
                                       rt.ssm_out,
                                       rt.ssm_k_local, rt.ssm_v_local,
-                                      rt.d_params, batch, ModelConfig::kRmsEps, rt.stream);
+                                      rt.d_params, batch, ModelConfig::kRmsEps, rt.stream,
+                                      rt.d_gdn_arrival, &gdn_sc);
 
         launch_quantize_q8_1(rt.ssm_out, rt.ssm_out_q8, rt.ssm_v_local * ModelConfig::kSsmStateSize, batch, rt.stream);
         launch_wtile_matmul(lw.ssm_out, rt.ssm_out_q8, nullptr, rt.partial_f16, batch, rt.stream);
     }
 
-    // 4. Fused Coherent FP16 AllReduce + Attention Hyper-Connection Combine!
-    launch_ar_hc_combine_f16(res_hc_ptr, rt.partial_f16,
-                             ar_buf_f16_[dev], ar_buf_f16_[peer],
-                             ar_flag_[dev], ar_flag_[peer],
-                             rt.hc_lo_inj, rt.d_params, seq_off_base + 0u,
-                             ModelConfig::kHiddenSize, ModelConfig::kHcCount,
-                             inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
+    // 4. Fused Coherent FP16 AllReduce + Attention Hyper-Connection Combine (+ FFN HC RMSNorm for batch <= 4)!
+    const bool fuse_ffn_rms = (batch <= 4);
+    if (batch > 4) {
+        launch_ar_hc_combine_f16_sdma(res_hc_ptr, rt.partial_f16, rt.ar_local_pack,
+                                      ar_buf_f16_[dev], ar_buf_f16_[peer],
+                                      ar_flag_[dev], ar_flag_[peer],
+                                      rt.hc_lo_inj, rt.d_params, cur_ar_seq_base_, seq_off_base + 0u,
+                                      ModelConfig::kHiddenSize, ModelConfig::kHcCount,
+                                      inj_stride, ModelConfig::kHcLowRank, inv_hc, batch,
+                                      rt.stream, rt.copy_stream, rt.ar_pack_ev, rt.ar_tx_ev, use_ar_q4_);
+    } else {
+        launch_ar_hc_combine_f16(res_hc_ptr, rt.partial_f16,
+                                 ar_buf_f16_[dev], ar_buf_f16_[peer],
+                                 ar_flag_[dev], ar_flag_[peer],
+                                 rt.hc_lo_inj, rt.d_params, seq_off_base + 0u,
+                                 ModelConfig::kHiddenSize, ModelConfig::kHcCount,
+                                 inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream,
+                                 rt.d_ar_local_flag,
+                                 fuse_ffn_rms ? static_cast<const float *>(lw.hc_ffn_norm.ptr) : nullptr,
+                                 fuse_ffn_rms ? rt.hc_xn : nullptr,
+                                 fuse_ffn_rms ? rt.hc_xn_q8 : nullptr,
+                                 ModelConfig::kRmsEps);
+    }
 
     // 5. FFN Hyper-Connection pre-mix (replicated)
-    run_hc_mix(dev, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, batch, /*has_inject=*/true, res_hc_ptr);
+    run_hc_mix(dev, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up, batch, /*has_inject=*/true, res_hc_ptr, fuse_ffn_rms);
 
-    // 6. MoE Router (replicated F32) + Sharded Routed Experts + GPU0-only Shared Expert
+    // 6. MoE Router (replicated F32) + Sharded Routed Experts + Folded/Sharded Shared Expert
     if (lw.has_routed_moe) {
+        const bool fold_shexp = lw.has_shexp && (batch < 16);
         launch_moe_router_top8(static_cast<const float *>(lw.ffn_gate_inp.ptr), rt.cur,
                                rt.moe_router_logits, rt.moe_top_ids, rt.moe_top_wts,
-                               ModelConfig::kHiddenSize, ModelConfig::kNumExperts, batch, rt.stream);
+                               ModelConfig::kHiddenSize, ModelConfig::kNumExperts, batch, rt.stream,
+                               fold_shexp ? static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr) : nullptr,
+                               fold_shexp ? rt.shexp_gate : nullptr,
+                               rt.d_router_arrival);
 
         if (batch >= 16) {
             launch_wtile_moe_prefill_grouped(lw.ffn_gate_up_exps, lw.ffn_down_exps,
@@ -718,15 +792,21 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                              rt.moe_hidden_q8, rt.moe_down_slots, rt.partial_f16,
                                              batch, rt.stream);
         } else {
-            launch_wtile_moe_gate_up_swiglu(lw.ffn_gate_up_exps, rt.cur_q8, rt.moe_top_ids, rt.moe_hidden_q8, batch, rt.stream);
+            launch_wtile_moe_gate_up_swiglu(lw.ffn_gate_up_exps, rt.cur_q8, rt.moe_top_ids, rt.moe_hidden_q8,
+                                            batch, rt.stream,
+                                            fold_shexp ? &lw.ffn_gate_up_shexp : nullptr,
+                                            fold_shexp ? rt.shexp_h_q8 : nullptr);
             launch_wtile_moe_down_accum(lw.ffn_down_exps, rt.moe_hidden_q8, rt.moe_top_ids, rt.moe_top_wts,
-                                        nullptr, rt.partial_f16, batch, rt.stream);
+                                        nullptr, rt.partial_f16, batch, rt.stream,
+                                        fold_shexp ? &lw.ffn_down_shexp : nullptr,
+                                        fold_shexp ? rt.shexp_h_q8 : nullptr,
+                                        fold_shexp ? rt.shexp_gate : nullptr);
         }
     } else {
         HIP_CHECK(hipMemsetAsync(rt.partial_f16, 0, static_cast<size_t>(batch) * ModelConfig::kHiddenSize * sizeof(__half), rt.stream));
     }
 
-    if (lw.has_shexp) {
+    if (lw.has_shexp && (!lw.has_routed_moe || batch >= 16)) {
         if (batch <= 4) {
             launch_wtile_shexp_gate_up_swiglu(lw.ffn_gate_up_shexp, rt.cur_q8, rt.shexp_h_q8, batch, rt.stream);
             launch_wtile_shexp_down_gated_add_f16(lw.ffn_down_shexp, rt.shexp_h_q8, rt.cur,
@@ -734,7 +814,7 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                                   rt.partial_f16, batch, rt.stream);
         } else {
             launch_wtile_matmul(lw.ffn_gate_up_shexp, rt.cur_q8, rt.shexp_gate_up, nullptr, batch, rt.stream);
-            launch_shexp_swiglu_q8_1(rt.shexp_gate_up, rt.shexp_h_q8, ModelConfig::kSharedFFN, batch, rt.stream);
+            launch_shexp_swiglu_q8_1(rt.shexp_gate_up, rt.shexp_h_q8, lw.shexp_ffn_local, batch, rt.stream);
             launch_wtile_matmul(lw.ffn_down_shexp, rt.shexp_h_q8, rt.shexp_out, nullptr, batch, rt.stream);
             launch_shexp_gated_add_f16(rt.partial_f16, rt.shexp_out, rt.cur,
                                        static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr),
@@ -742,13 +822,29 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
         }
     }
 
-    // 7. Fused Coherent FP16 AllReduce + FFN Hyper-Connection Combine!
-    launch_ar_hc_combine_f16(res_hc_ptr, rt.partial_f16,
-                             ar_buf_f16_[dev], ar_buf_f16_[peer],
-                             ar_flag_[dev], ar_flag_[peer],
-                             rt.hc_lo_inj, rt.d_params, seq_off_base + 1u,
-                             ModelConfig::kHiddenSize, ModelConfig::kHcCount,
-                             inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
+    // 7. Fused Coherent FP16 AllReduce + FFN Hyper-Connection Combine (+ next HC RMSNorm for batch <= 4)!
+    const bool fuse_next_rms = (batch <= 4) && (next_attn_hc_norm_w != nullptr);
+    if (batch > 4) {
+        launch_ar_hc_combine_f16_sdma(res_hc_ptr, rt.partial_f16, rt.ar_local_pack,
+                                      ar_buf_f16_[dev], ar_buf_f16_[peer],
+                                      ar_flag_[dev], ar_flag_[peer],
+                                      rt.hc_lo_inj, rt.d_params, cur_ar_seq_base_, seq_off_base + 1u,
+                                      ModelConfig::kHiddenSize, ModelConfig::kHcCount,
+                                      inj_stride, ModelConfig::kHcLowRank, inv_hc, batch,
+                                      rt.stream, rt.copy_stream, rt.ar_pack_ev, rt.ar_tx_ev, use_ar_q4_);
+    } else {
+        launch_ar_hc_combine_f16(res_hc_ptr, rt.partial_f16,
+                                 ar_buf_f16_[dev], ar_buf_f16_[peer],
+                                 ar_flag_[dev], ar_flag_[peer],
+                                 rt.hc_lo_inj, rt.d_params, seq_off_base + 1u,
+                                 ModelConfig::kHiddenSize, ModelConfig::kHcCount,
+                                 inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream,
+                                 rt.d_ar_local_flag,
+                                 fuse_next_rms ? next_attn_hc_norm_w : nullptr,
+                                 fuse_next_rms ? rt.hc_xn : nullptr,
+                                 fuse_next_rms ? rt.hc_xn_q8 : nullptr,
+                                 ModelConfig::kRmsEps);
+    }
 }
 
 void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool compute_logits_all) {
@@ -769,8 +865,18 @@ void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool 
     }
 
     // 2. All 40 trunk layers (seq_off = 1 .. 80)
+    const bool fuse_out_rms = (batch <= 4) && (compute_logits_all || batch == 1);
     for (int32_t l = 0; l < ModelConfig::kNumLayers; ++l) {
-        run_layer(dev, gw.layers[l], batch, 1u + 2u * static_cast<uint32_t>(l), /*is_mtp_block=*/false);
+        const bool skip_rms = (batch <= 4) && (l >= 2);
+        const float * next_rms_w = nullptr;
+        if (batch <= 4) {
+            if (l >= 1 && l + 1 < ModelConfig::kNumLayers) {
+                next_rms_w = static_cast<const float *>(gw.layers[l + 1].hc_attn_norm.ptr);
+            } else if (l == ModelConfig::kNumLayers - 1 && fuse_out_rms) {
+                next_rms_w = static_cast<const float *>(gw.output_hc_norm.ptr);
+            }
+        }
+        run_layer(dev, gw.layers[l], batch, 1u + 2u * static_cast<uint32_t>(l), /*is_mtp_block=*/false, skip_rms, next_rms_w);
     }
 
     // 3. Save trunk residual for MTP & compute vocab-sharded logits
@@ -780,7 +886,7 @@ void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool 
                                      static_cast<size_t>(batch) * ModelConfig::kHcDim * sizeof(float),
                                      hipMemcpyDeviceToDevice, rt.stream));
         }
-        run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, batch, /*has_inject=*/false, rt.res_hc);
+        run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, batch, /*has_inject=*/false, rt.res_hc, fuse_out_rms);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, batch, rt.stream);
         launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
         launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
@@ -791,7 +897,7 @@ void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool 
                                      ModelConfig::kHcDim * sizeof(float),
                                      hipMemcpyDeviceToDevice, rt.stream));
         }
-        run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, 1, /*has_inject=*/false, last_hc);
+        run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, 1, /*has_inject=*/false, last_hc, fuse_out_rms);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, 1, rt.stream);
         launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
         launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
@@ -826,11 +932,13 @@ void Engine::run_mtp_step_dev(int dev, int32_t batch, bool use_params_tokens, bo
     launch_wtile_matmul(mtp.eh_proj, rt.mtp_eh_q8, rt.mtp_res_hc, nullptr, batch * ModelConfig::kHcCount, rt.stream);
 
     // 3. BIA-TP blk.40 (Full Attn + MoE, seq_off = 1, 2)
-    run_layer(dev, mtp.block, batch, 1u, /*is_mtp_block=*/true);
+    const bool fuse_head_rms = compute_logits && (batch <= 4);
+    run_layer(dev, mtp.block, batch, 1u, /*is_mtp_block=*/true, /*skip_attn_rmsnorm=*/false,
+              fuse_head_rms ? static_cast<const float *>(mtp.hc_head_norm.ptr) : nullptr);
 
     // 4. Optional MTP head logits
     if (compute_logits) {
-        run_hc_mix(dev, mtp.hc_head_norm, mtp.hc_head_down, mtp.hc_head_up, batch, /*has_inject=*/false, rt.mtp_res_hc);
+        run_hc_mix(dev, mtp.hc_head_norm, mtp.hc_head_down, mtp.hc_head_up, batch, /*has_inject=*/false, rt.mtp_res_hc, fuse_head_rms);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, batch, rt.stream);
         launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
         launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
@@ -898,10 +1006,11 @@ void Engine::forward_batch(const int32_t * tokens, int32_t batch, bool sync_all_
 
     // 2. Prepare StepParams (identical ar_seq_base on both GPUs!)
     StepParams sp{};
-    sp.pos_start   = start_pos;
-    sp.in_slot     = cur_slot_;
-    sp.ar_seq_base = ar_seq_base_;
-    ar_seq_base_  += 128u;
+    sp.pos_start     = start_pos;
+    sp.in_slot       = cur_slot_;
+    sp.ar_seq_base   = ar_seq_base_;
+    cur_ar_seq_base_ = sp.ar_seq_base;
+    ar_seq_base_    += 128u;
     for (int i = 0; i < 4; ++i) {
         sp.out_slots[i] = (batch <= 4) ? ((cur_slot_ + i) & 3) : cur_slot_;
         sp.tokens[i]    = (i < batch) ? tokens[i] : 0;
@@ -1175,10 +1284,11 @@ void Engine::profile_decode_step() {
     }
 
     StepParams sp{};
-    sp.pos_start   = start_pos;
-    sp.in_slot     = cur_slot_;
-    sp.ar_seq_base = ar_seq_base_;
-    ar_seq_base_  += 128u;
+    sp.pos_start     = start_pos;
+    sp.in_slot       = cur_slot_;
+    sp.ar_seq_base   = ar_seq_base_;
+    cur_ar_seq_base_ = sp.ar_seq_base;
+    ar_seq_base_    += 128u;
     sp.out_slots[0] = (cur_slot_ + 1) & 3;
     sp.tokens[0]    = tok;
 
@@ -1274,7 +1384,7 @@ void Engine::profile_decode_step() {
                                              static_cast<const float *>(lw.ssm_conv1d.ptr), static_cast<const float *>(lw.ssm_dt_bias.ptr), static_cast<const float *>(lw.ssm_a.ptr),
                                              rt.conv_state_slots + co, rt.conv_slot_stride, rt.d_arrival, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, 1, rt.stream);
                     launch_gdn_decode_qwen4_slots(rt.ssm_conv_out, rt.attn_qkvz_ba, ts, zo, rt.ssm_gate, rt.ssm_beta, static_cast<const float *>(lw.ssm_norm.ptr),
-                                                  rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, 1, ModelConfig::kRmsEps, rt.stream);
+                                                  rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, 1, ModelConfig::kRmsEps, rt.stream, rt.d_gdn_arrival);
                     launch_quantize_q8_1(rt.ssm_out, rt.ssm_out_q8, rt.ssm_v_local * ModelConfig::kSsmStateSize, 1, rt.stream);
                     launch_wtile_matmul(lw.ssm_out, rt.ssm_out_q8, nullptr, rt.partial_f16, 1, rt.stream);
                 }
@@ -1297,17 +1407,25 @@ void Engine::profile_decode_step() {
                 auto & e = mk(dev, 7);
                 HIP_CHECK(hipEventRecord(e.a, rt.stream));
                 if (lw.has_routed_moe) {
-                    launch_moe_router_top8(static_cast<const float *>(lw.ffn_gate_inp.ptr), rt.cur, rt.moe_router_logits, rt.moe_top_ids, rt.moe_top_wts, ModelConfig::kHiddenSize, ModelConfig::kNumExperts, 1, rt.stream);
-                    launch_wtile_moe_gate_up_swiglu(lw.ffn_gate_up_exps, rt.cur_q8, rt.moe_top_ids, rt.moe_hidden_q8, 1, rt.stream);
-                    launch_wtile_moe_down_accum(lw.ffn_down_exps, rt.moe_hidden_q8, rt.moe_top_ids, rt.moe_top_wts, nullptr, rt.partial_f16, 1, rt.stream);
+                    launch_moe_router_top8(static_cast<const float *>(lw.ffn_gate_inp.ptr), rt.cur, rt.moe_router_logits, rt.moe_top_ids, rt.moe_top_wts, ModelConfig::kHiddenSize, ModelConfig::kNumExperts, 1, rt.stream,
+                                           lw.has_shexp ? static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr) : nullptr,
+                                           lw.has_shexp ? rt.shexp_gate : nullptr,
+                                           rt.d_router_arrival);
+                    launch_wtile_moe_gate_up_swiglu(lw.ffn_gate_up_exps, rt.cur_q8, rt.moe_top_ids, rt.moe_hidden_q8, 1, rt.stream,
+                                                    lw.has_shexp ? &lw.ffn_gate_up_shexp : nullptr,
+                                                    lw.has_shexp ? rt.shexp_h_q8 : nullptr);
+                    launch_wtile_moe_down_accum(lw.ffn_down_exps, rt.moe_hidden_q8, rt.moe_top_ids, rt.moe_top_wts, nullptr, rt.partial_f16, 1, rt.stream,
+                                                lw.has_shexp ? &lw.ffn_down_shexp : nullptr,
+                                                lw.has_shexp ? rt.shexp_h_q8 : nullptr,
+                                                lw.has_shexp ? rt.shexp_gate : nullptr);
                 } else {
                     HIP_CHECK(hipMemsetAsync(rt.partial_f16, 0, static_cast<size_t>(ModelConfig::kHiddenSize) * sizeof(__half), rt.stream));
-                }
-                if (lw.has_shexp) {
-                    launch_wtile_shexp_gate_up_swiglu(lw.ffn_gate_up_shexp, rt.cur_q8, rt.shexp_h_q8, 1, rt.stream);
-                    launch_wtile_shexp_down_gated_add_f16(lw.ffn_down_shexp, rt.shexp_h_q8, rt.cur,
-                                                          static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr),
-                                                          rt.partial_f16, 1, rt.stream);
+                    if (lw.has_shexp) {
+                        launch_wtile_shexp_gate_up_swiglu(lw.ffn_gate_up_shexp, rt.cur_q8, rt.shexp_h_q8, 1, rt.stream);
+                        launch_wtile_shexp_down_gated_add_f16(lw.ffn_down_shexp, rt.shexp_h_q8, rt.cur,
+                                                              static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr),
+                                                              rt.partial_f16, 1, rt.stream);
+                    }
                 }
                 HIP_CHECK(hipEventRecord(e.b, rt.stream));
             }
@@ -1381,10 +1499,11 @@ void Engine::profile_prefill_chunk(int32_t batch) {
                  batch, std::chrono::duration<double, std::milli>(tp1 - tp0).count());
 
     StepParams sp{};
-    sp.pos_start   = start_pos;
-    sp.in_slot     = cur_slot_;
-    sp.ar_seq_base = ar_seq_base_;
-    ar_seq_base_  += 128u;
+    sp.pos_start     = start_pos;
+    sp.in_slot       = cur_slot_;
+    sp.ar_seq_base   = ar_seq_base_;
+    cur_ar_seq_base_ = sp.ar_seq_base;
+    ar_seq_base_    += 128u;
     for (int i = 0; i < 4; ++i) sp.out_slots[i] = cur_slot_;
 
     constexpr int kCats = 10;
@@ -1477,8 +1596,9 @@ void Engine::profile_prefill_chunk(int32_t batch) {
                     launch_ssm_pre_gdn_slots(rt.attn_qkvz_ba, ts, rt.ssm_conv_dim, bao, rt.ssm_v_local,
                                              static_cast<const float *>(lw.ssm_conv1d.ptr), static_cast<const float *>(lw.ssm_dt_bias.ptr), static_cast<const float *>(lw.ssm_a.ptr),
                                              rt.conv_state_slots + co, rt.conv_slot_stride, rt.d_arrival, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, batch, rt.stream);
+                    const GdnChunkScratch gdn_sc{ rt.gdn_w_f16, rt.gdn_u_f16, rt.gdn_k_f16, rt.gdn_q_f16, rt.gdn_m_f16, rt.gdn_gc_last };
                     launch_gdn_decode_qwen4_slots(rt.ssm_conv_out, rt.attn_qkvz_ba, ts, zo, rt.ssm_gate, rt.ssm_beta, static_cast<const float *>(lw.ssm_norm.ptr),
-                                                  rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, batch, ModelConfig::kRmsEps, rt.stream);
+                                                  rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, batch, ModelConfig::kRmsEps, rt.stream, nullptr, &gdn_sc);
                     launch_quantize_q8_1(rt.ssm_out, rt.ssm_out_q8, rt.ssm_v_local * ModelConfig::kSsmStateSize, batch, rt.stream);
                     launch_wtile_matmul(lw.ssm_out, rt.ssm_out_q8, nullptr, rt.partial_f16, batch, rt.stream);
                 }
@@ -1487,8 +1607,9 @@ void Engine::profile_prefill_chunk(int32_t batch) {
             {
                 auto & e = mk(dev, 5);
                 HIP_CHECK(hipEventRecord(e.a, rt.stream));
-                launch_ar_hc_combine_f16(rt.res_hc, rt.partial_f16, ar_buf_f16_[dev], ar_buf_f16_[peer], ar_flag_[dev], ar_flag_[peer],
-                                         rt.hc_lo_inj, rt.d_params, seq_base + 0u, ModelConfig::kHiddenSize, ModelConfig::kHcCount, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
+                launch_ar_hc_combine_f16_sdma(rt.res_hc, rt.partial_f16, rt.ar_local_pack, ar_buf_f16_[dev], ar_buf_f16_[peer], ar_flag_[dev], ar_flag_[peer],
+                                              rt.hc_lo_inj, rt.d_params, cur_ar_seq_base_, seq_base + 0u, ModelConfig::kHiddenSize, ModelConfig::kHcCount, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch,
+                                              rt.stream, rt.copy_stream, rt.ar_pack_ev, rt.ar_tx_ev, use_ar_q4_);
                 HIP_CHECK(hipEventRecord(e.b, rt.stream));
             }
             {
@@ -1510,7 +1631,7 @@ void Engine::profile_prefill_chunk(int32_t batch) {
                 }
                 if (lw.has_shexp) {
                     launch_wtile_matmul(lw.ffn_gate_up_shexp, rt.cur_q8, rt.shexp_gate_up, nullptr, batch, rt.stream);
-                    launch_shexp_swiglu_q8_1(rt.shexp_gate_up, rt.shexp_h_q8, ModelConfig::kSharedFFN, batch, rt.stream);
+                    launch_shexp_swiglu_q8_1(rt.shexp_gate_up, rt.shexp_h_q8, lw.shexp_ffn_local, batch, rt.stream);
                     launch_wtile_matmul(lw.ffn_down_shexp, rt.shexp_h_q8, rt.shexp_out, nullptr, batch, rt.stream);
                     launch_shexp_gated_add_f16(rt.partial_f16, rt.shexp_out, rt.cur, static_cast<const float *>(lw.ffn_gate_inp_shexp.ptr), ModelConfig::kHiddenSize, batch, rt.stream);
                 }
@@ -1519,8 +1640,9 @@ void Engine::profile_prefill_chunk(int32_t batch) {
             {
                 auto & e = mk(dev, 8);
                 HIP_CHECK(hipEventRecord(e.a, rt.stream));
-                launch_ar_hc_combine_f16(rt.res_hc, rt.partial_f16, ar_buf_f16_[dev], ar_buf_f16_[peer], ar_flag_[dev], ar_flag_[peer],
-                                         rt.hc_lo_inj, rt.d_params, seq_base + 1u, ModelConfig::kHiddenSize, ModelConfig::kHcCount, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch, rt.stream);
+                launch_ar_hc_combine_f16_sdma(rt.res_hc, rt.partial_f16, rt.ar_local_pack, ar_buf_f16_[dev], ar_buf_f16_[peer], ar_flag_[dev], ar_flag_[peer],
+                                              rt.hc_lo_inj, rt.d_params, cur_ar_seq_base_, seq_base + 1u, ModelConfig::kHiddenSize, ModelConfig::kHcCount, inj_stride, ModelConfig::kHcLowRank, inv_hc, batch,
+                                              rt.stream, rt.copy_stream, rt.ar_pack_ev, rt.ar_tx_ev, use_ar_q4_);
                 HIP_CHECK(hipEventRecord(e.b, rt.stream));
             }
         }
@@ -1561,7 +1683,7 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
     if (rng == 0) rng = 0x123456789abcdef0ULL;
 
     const auto t_pre0 = Clock::now();
-    int32_t reused = try_restore_prefix(prompt_tokens);
+    int32_t reused = sp.cache_prompt ? try_restore_prefix(prompt_tokens) : 0;
     st.cached_tokens = reused;
     if (reused == 0) {
         reset();
@@ -1570,9 +1692,13 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
     const auto t_pre1 = Clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
 
-    kv_tokens_ = token_history_;
-    if (token_history_.size() >= 256) {
-        save_checkpoint(0);
+    if (sp.cache_prompt) {
+        kv_tokens_ = token_history_;
+        if (token_history_.size() >= 256) {
+            save_checkpoint(0);
+        }
+    } else {
+        kv_tokens_.clear();
     }
 
     std::vector<int32_t> generated;
@@ -1816,9 +1942,13 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
     const auto t_dec1 = Clock::now();
     st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
 
-    kv_tokens_ = token_history_;
-    if (token_history_.size() >= 256) {
-        save_checkpoint(0);
+    if (sp.cache_prompt) {
+        kv_tokens_ = token_history_;
+        if (token_history_.size() >= 256) {
+            save_checkpoint(0);
+        }
+    } else {
+        kv_tokens_.clear();
     }
 
     if (stats) *stats = st;
