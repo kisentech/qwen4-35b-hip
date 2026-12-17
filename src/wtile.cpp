@@ -998,6 +998,12 @@ bool run_wtile_gpu_self_test() {
         hipStream_t stream = nullptr;
         HIP_CHECK(hipStreamCreate(&stream));
 
+        // Ops kernels that have a restructured variant must stay bit-exact with the reference.
+        if (!run_v2_ops_self_test(dev)) {
+            HIP_CHECK(hipStreamDestroy(stream));
+            return false;
+        }
+
         for (GgmlType qtype : { GgmlType::Q4_K, GgmlType::Q4_0 }) {
             // A. Matmul paths: Split-K (rows=260, cols=2048, B=1,3), K4 (rows=512, cols=512, B=2),
             //    Standard GEMV (rows=4208, cols=512, B=1), WMMA (rows=512, cols=512, B=19)

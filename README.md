@@ -145,6 +145,8 @@ cmake --build build -j $(nproc)
 # Optional: --api-key-file api.key
 ```
 
+> **MTP Draft Depth**: `--mtp N` (default 3) is the *maximum* number of draft tokens per verify step. The engine measures tokens per millisecond for each depth and uses the fastest one, probing the other depths every 8th cycle: depth 3 pays off when drafts are almost always accepted (code), depth 1-2 on prose. `--mtp-fixed` restores a fixed depth (`--mtp 2 --mtp-fixed` is the behaviour of earlier versions).
+
 > **Server Security Note**: `src/server.cpp` is a minimal single-threaded sequential HTTP server without TLS and with permissive CORS (`Access-Control-Allow-Origin: *`), a 30 s client receive timeout, and a 64 MiB request body cap. Keep `--host 127.0.0.1` by default; only pass `--host 0.0.0.0` on a trusted LAN / VPN or behind a TLS-terminating reverse proxy, and pair it with `--api-key-file`.
 
 ### Reproducing the Benchmarks & Quality Checks
@@ -158,6 +160,19 @@ python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url ht
 
 # Quality benchmark (greedy, 50K NIAH, tool calling, 20 Python coding tasks in subprocess)
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
+
+# Numerics check for a code change. The engine is not bit-reproducible run to run (float atomics
+# in the split-K GEMV), so greedy answers are compared statistically: the previous build against
+# itself gives the noise floor, previous against new has to stay within it.
+python3 bench/greedy_agreement.py collect --out old_a.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py collect --out old_b.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py collect --out new_a.json --base-url http://127.0.0.1:8080
+python3 bench/greedy_agreement.py compare old_a.json old_b.json
+python3 bench/greedy_agreement.py compare old_a.json new_a.json
+
+# Per-kernel breakdown of a rocprofv3 trace (modes: decode, mtp, prefill)
+rocprofv3 --kernel-trace -T -d OUT -o k --output-format csv -- ./build/qwen4-35b-hip MODEL --bench-pos 8 --gen 2
+python3 bench/analyze_trace.py decode OUT/k_kernel_trace.csv
 ```
 
 > **Quality Verification Note**: `--self-test` verifies `WTileQ8` / `WTileQ6` / `WTileQ5` repacking against raw GGUF block dequantization, and `bench/compare_quality.py` checks end-to-end greedy outputs, 50K NIAH, tool calling, and 20 Python coding tasks (executed in a 5 s-timeout child subprocess, not a full OS sandbox). Full Perplexity (PPL) / logit-difference benchmarks against `llama.cpp` are not yet published here.

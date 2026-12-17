@@ -2,14 +2,23 @@
 #include "qwen4/quants.hpp"
 #include "qwen4/hip_utils.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
 
 namespace qwen4 {
 
 namespace {
 
 constexpr int kWaveSize = 32;
+
+// Grid.x cap for k_qsa_score_blocks. The static decode graph cannot size its grid from the
+// position, so it always launches this many blocks and the kernel's grid-stride loop covers the
+// rest (one extra pass per block per 8192 visible pools).
+constexpr int32_t kQsaScoreMaxBlocks = 2048;
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
@@ -778,6 +787,44 @@ __global__ void k_moe_router_gemv(const float * __restrict__ router_w,
     if (lane == 0) router_logits[static_cast<size_t>(t) * n_experts + e] = acc;
 }
 
+// Prefill (batch > 4) variant of k_moe_router_gemv. The original launches one block per
+// (4 experts, token) and re-reads the same 32 KB of router weights for every token: 1 GB of L2
+// traffic per 512-token chunk. Here each block keeps its 4 expert rows in registers and walks a
+// tile of tokens. The per-lane address sequence and the accumulate expression are unchanged, so
+// the logits are bit-identical.
+template <int ITERS>
+__global__ void k_moe_router_gemv_tiled(const float * __restrict__ router_w,
+                                        const float * __restrict__ cur,
+                                        float * __restrict__ router_logits,
+                                        int32_t n_embd, int32_t n_experts,
+                                        int32_t batch, int32_t tokens_per_block) {
+    const int wid  = threadIdx.x / kWaveSize;
+    const int lane = threadIdx.x % kWaveSize;
+    const int e    = blockIdx.x * 4 + wid;
+    if (e >= n_experts) return;
+
+    const float * w = router_w + static_cast<size_t>(e) * n_embd;
+    float4 wv[ITERS];
+#pragma unroll
+    for (int k = 0; k < ITERS; ++k) {
+        wv[k] = *reinterpret_cast<const float4 *>(w + (k * kWaveSize + lane) * 4);
+    }
+
+    const int t_begin = blockIdx.y * tokens_per_block;
+    const int t_end   = min(batch, t_begin + tokens_per_block);
+    for (int t = t_begin; t < t_end; ++t) {
+        const float * x = cur + static_cast<size_t>(t) * n_embd;
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < ITERS; ++k) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (k * kWaveSize + lane) * 4);
+            acc += wv[k].x * xv.x + wv[k].y * xv.y + wv[k].z * xv.z + wv[k].w * xv.w;
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) router_logits[static_cast<size_t>(t) * n_experts + e] = acc;
+    }
+}
+
 __global__ void k_moe_router_softmax_top8(const float * __restrict__ router_logits,
                                           int32_t * __restrict__ top_ids,
                                           float * __restrict__ top_weights,
@@ -946,6 +993,81 @@ __global__ void k_ssm_pre_gdn_slots(const float * __restrict__ qkvz_ba,
             const size_t oidx  = static_cast<size_t>(t) * v_local + h;
             beta_out[oidx] = sigmoid_f(ba_t[h]);
             gate_out[oidx] = softplus_f(ba_t[v_local + h] + dtb) * sa;
+        }
+    }
+}
+
+// Prefill (batch > 4) variant of k_ssm_pre_gdn_slots: one thread per (channel, token) instead of
+// one thread per channel looping over every token. The depth-4 window of token t is x[t-3..t];
+// for t < 3 the leading samples are the in-slot state (the last three inputs before pos_start),
+// so nothing has to be carried sequentially and the arithmetic per token is unchanged. The block
+// that arrives last overwrites the in-slot state with the final three samples, once every block
+// has finished reading the old one. `arrival` must be 0 before the launch; the kernel resets it.
+__global__ void k_ssm_pre_gdn_parallel(const float * __restrict__ qkvz_ba,
+                                       int32_t total_stride,
+                                       int32_t conv_dim_local,
+                                       int32_t ba_offset,
+                                       int32_t v_local,
+                                       const float * __restrict__ conv_w,
+                                       const float * __restrict__ dt_bias,
+                                       const float * __restrict__ ssm_a,
+                                       float * __restrict__ conv_state_slots,
+                                       size_t conv_slot_stride,
+                                       float * __restrict__ conv_out,
+                                       float * __restrict__ gate_out,
+                                       float * __restrict__ beta_out,
+                                       int32_t * __restrict__ arrival,
+                                       const StepParams * __restrict__ d_params,
+                                       int32_t batch) {
+    __shared__ int s_last;
+    if (threadIdx.x == 0) s_last = 0;
+
+    const int32_t in_slot = d_params->in_slot;
+    const size_t  n_conv  = static_cast<size_t>(conv_dim_local) * batch;
+    const size_t  n_gate  = static_cast<size_t>(v_local) * batch;
+    const size_t  idx     = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (idx < n_conv) {
+        const int t = static_cast<int>(idx / static_cast<size_t>(conv_dim_local));
+        const int c = static_cast<int>(idx % static_cast<size_t>(conv_dim_local));
+        const float * st = conv_state_slots + static_cast<size_t>(in_slot) * conv_slot_stride + c * 3;
+        const float * x  = qkvz_ba + static_cast<size_t>(t) * total_stride + c;
+        const float x0 = x[0];
+        const float x1 = (t >= 1) ? x[-total_stride]     : st[2];
+        const float x2 = (t >= 2) ? x[-2 * total_stride] : st[t + 1];
+        const float x3 = (t >= 3) ? x[-3 * total_stride] : st[t];
+        const float * w = conv_w + c * 4;
+        conv_out[static_cast<size_t>(t) * conv_dim_local + c] =
+            silu_f(w[0] * x3 + w[1] * x2 + w[2] * x1 + w[3] * x0);
+    } else if (idx < n_conv + n_gate) {
+        const size_t g   = idx - n_conv;
+        const int    t   = static_cast<int>(g / static_cast<size_t>(v_local));
+        const int    h   = static_cast<int>(g % static_cast<size_t>(v_local));
+        const float *ba_t = qkvz_ba + static_cast<size_t>(t) * total_stride + ba_offset;
+        const size_t oidx = static_cast<size_t>(t) * v_local + h;
+        beta_out[oidx] = sigmoid_f(ba_t[h]);
+        gate_out[oidx] = softplus_f(ba_t[v_local + h] + dt_bias[h]) * ssm_a[h];
+    }
+
+    // Every thread reaches both barriers (there is no early return above).
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int arrived = __hip_atomic_fetch_add(arrival, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == static_cast<int>(gridDim.x) - 1) s_last = 1;
+    }
+    __syncthreads();
+
+    if (s_last) {
+        float *       st = conv_state_slots + static_cast<size_t>(in_slot) * conv_slot_stride;
+        const float * x  = qkvz_ba + static_cast<size_t>(batch - 3) * total_stride;
+        for (int c = static_cast<int>(threadIdx.x); c < conv_dim_local; c += static_cast<int>(blockDim.x)) {
+            st[c * 3 + 0] = x[c];
+            st[c * 3 + 1] = x[c + total_stride];
+            st[c * 3 + 2] = x[c + 2 * total_stride];
+        }
+        if (threadIdx.x == 0) {
+            __hip_atomic_store(arrival, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -1347,23 +1469,29 @@ __global__ void k_qsa_score_blocks(const float * __restrict__ idx_q,
 
     const int wid  = threadIdx.x / kWaveSize;
     const int lane = threadIdx.x % kWaveSize;
-    const int blk  = blockIdx.x * 4 + wid;
-    if (blk >= n_vis_pool) return;
-
-    const int d0 = lane * 4;
-    const __half * kp = k_pool_cache + static_cast<size_t>(blk) * D + d0;
-    const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]);
-    const float k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
+    const int d0   = lane * 4;
 
     const float * qt = idx_q + static_cast<size_t>(t) * (ModelConfig::kIndexerHeads * D);
-    float total_score = 0.0f;
+    float4 qv[ModelConfig::kIndexerHeads];
 #pragma unroll
     for (int h = 0; h < ModelConfig::kIndexerHeads; ++h) {
-        const float4 qv = *reinterpret_cast<const float4 *>(qt + h * D + d0);
-        float dot = warp_reduce_sum(qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3);
-        total_score += fmaxf(0.0f, dot);
+        qv[h] = *reinterpret_cast<const float4 *>(qt + h * D + d0);
     }
-    if (lane == 0) idx_scores[static_cast<size_t>(t) * max_pools + blk] = total_score * SCALE;
+
+    // Grid-stride over pools, so any grid.x is correct: the static decode graph launches a
+    // small fixed grid, prefill sizes the grid from the position.
+    for (int blk = blockIdx.x * 4 + wid; blk < n_vis_pool; blk += gridDim.x * 4) {
+        const __half * kp = k_pool_cache + static_cast<size_t>(blk) * D + d0;
+        const float k0 = __half2float(kp[0]), k1 = __half2float(kp[1]);
+        const float k2 = __half2float(kp[2]), k3 = __half2float(kp[3]);
+        float total_score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < ModelConfig::kIndexerHeads; ++h) {
+            float dot = warp_reduce_sum(qv[h].x * k0 + qv[h].y * k1 + qv[h].z * k2 + qv[h].w * k3);
+            total_score += fmaxf(0.0f, dot);
+        }
+        if (lane == 0) idx_scores[static_cast<size_t>(t) * max_pools + blk] = total_score * SCALE;
+    }
 }
 
 __global__ void k_qsa_select_top512(const float * __restrict__ idx_scores,
@@ -2117,12 +2245,14 @@ __global__ void k_mtp_eh_prep_q8_1(const float * __restrict__ tok_embd,
 }
 
 // ============================================================================
-// 9. GPU Vocab-Shard Argmax & Top-K Filter
+// 9. GPU Vocab-Shard Argmax + Top-K Filter
+//    The *_ref kernels are the original single-block scalar scans, kept only as the reference for
+//    --test-wtile. The tiled k_argmax_f32 / k_topk_filter_f32 below them replace them.
 // ============================================================================
-__global__ void k_argmax_f32(const float * __restrict__ logits,
-                             ArgmaxResult * __restrict__ out,
-                             int32_t vocab_local,
-                             int32_t vocab_offset) {
+__global__ void k_argmax_f32_ref(const float * __restrict__ logits,
+                                 ArgmaxResult * __restrict__ out,
+                                 int32_t vocab_local,
+                                 int32_t vocab_offset) {
     __shared__ float   s_val[8];
     __shared__ int32_t s_idx[8];
     const int t   = blockIdx.x;
@@ -2158,10 +2288,10 @@ __global__ void k_argmax_f32(const float * __restrict__ logits,
     }
 }
 
-__global__ void k_topk_filter_f32(const float * __restrict__ logits,
-                                  TopKResult * __restrict__ out,
-                                  int32_t vocab_local,
-                                  int32_t vocab_offset) {
+__global__ void k_topk_filter_f32_ref(const float * __restrict__ logits,
+                                      TopKResult * __restrict__ out,
+                                      int32_t vocab_local,
+                                      int32_t vocab_offset) {
     __shared__ float    s_max[8];
     __shared__ uint32_t s_cnt;
     const int t   = blockIdx.x;
@@ -2238,6 +2368,250 @@ __global__ void k_topk_filter_f32(const float * __restrict__ logits,
     if (tid == 0) {
         res.count = (s_cnt <= static_cast<uint32_t>(kMaxTopKCands)) ? static_cast<int32_t>(s_cnt) : -1;
     }
+}
+
+// One block per tile of the row and per pass. The original kernels scanned a whole row from a
+// single 256-thread block with one scalar load in flight per thread, which is latency-bound
+// (~150 us per kernel for the 159k-row shard); those are the *_ref kernels above, kept as the
+// reference for --test-wtile.
+constexpr int kLmTileFloat4 = 512;   // logits per block and pass: 4 * kLmTileFloat4
+
+// Pass 1: argmax of the row, ties go to the lowest index. Every block reduces its tile; the last
+// block to arrive merges the per-tile winners, publishes the row maximum for pass 2 and resets
+// the arrival counter.
+__global__ void __launch_bounds__(256)
+k_argmax_f32(const float * __restrict__ logits,
+             ArgmaxResult * __restrict__ out,
+             LmReduceScratch * __restrict__ scratch,
+             int32_t vocab_local,
+             int32_t vocab_offset) {
+    __shared__ float   s_val[8];
+    __shared__ int32_t s_idx[8];
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid / kWaveSize;
+    const int lid = tid % kWaveSize;
+
+    const int     i0 = blockIdx.x * (4 * kLmTileFloat4);
+    const int     i1 = min(vocab_local, i0 + 4 * kLmTileFloat4);
+    const float * lt = logits + static_cast<size_t>(t) * vocab_local;
+
+    float   bv = -1e30f;
+    int32_t bi = vocab_local;
+    if ((reinterpret_cast<uintptr_t>(lt) & 15u) == 0) {
+        // i0 is a multiple of 4, so the float4 groups of this tile start at i0 / 4.
+        const int j1 = i1 >> 2;
+#pragma unroll
+        for (int u = 0; u < kLmTileFloat4 / 256; ++u) {
+            const int j = (i0 >> 2) + u * 256 + tid;
+            if (j < j1) {
+                const float4 v = *reinterpret_cast<const float4 *>(lt + j * 4);
+                const int i = j * 4;
+                float   m  = v.x;
+                int32_t mi = i;
+                if (v.y > m) { m = v.y; mi = i + 1; }
+                if (v.z > m) { m = v.z; mi = i + 2; }
+                if (v.w > m) { m = v.w; mi = i + 3; }
+                if (m > bv || (m == bv && mi < bi)) { bv = m; bi = mi; }
+            }
+        }
+        for (int i = (j1 << 2) + tid; i < i1; i += 256) {   // row length not a multiple of 4
+            const float v = lt[i];
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+    } else {
+        for (int i = i0 + tid; i < i1; i += 256) {          // row is not 16-byte aligned
+            const float v = lt[i];
+            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+        }
+    }
+#pragma unroll
+    for (int off = kWaveSize / 2; off > 0; off >>= 1) {
+        float   ov = __shfl_xor(bv, off, kWaveSize);
+        int32_t oi = __shfl_xor(bi, off, kWaveSize);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lid == 0) { s_val[wid] = bv; s_idx[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+        float   wv = (lid < 8) ? s_val[lid] : -1e30f;
+        int32_t wi = (lid < 8) ? s_idx[lid] : vocab_local;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float   ov = __shfl_xor(wv, off, kWaveSize);
+            int32_t oi = __shfl_xor(wi, off, kWaveSize);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lid == 0) { s_val[0] = wv; s_idx[0] = wi; }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        LmReduceScratch & sc = scratch[t];
+        sc.parts[blockIdx.x] = { s_val[0], s_idx[0] };
+        __threadfence();
+        const int arrived = __hip_atomic_fetch_add(&sc.am_arrived, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == static_cast<int>(gridDim.x) - 1) {
+            float   wv = -1e30f;
+            int32_t wi = vocab_local;
+            for (int k = 0; k < static_cast<int>(gridDim.x); ++k) {
+                const ArgmaxResult & c = sc.parts[k];
+                if (c.val > wv || (c.val == wv && c.idx < wi)) { wv = c.val; wi = c.idx; }
+            }
+            if (wi >= vocab_local) wi = 0;
+            out[t]  = { wv, wi + vocab_offset };
+            sc.gmax = wv;
+            __hip_atomic_store(&sc.am_arrived, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+// Pass 2: every logit within 10 of the row maximum is a sampling candidate (the rule of the
+// reference kernel, so the candidate set is identical; the order of the items is unspecified in
+// both). Blocks append through a global counter and stop using it once the list is full. The last
+// block to arrive finalises the count; when more than kMaxTopKCands candidates passed it bisects a
+// tighter threshold over the whole row, exactly as the reference does.
+constexpr int kLmUnroll = 8;   // float4 loads kept in flight per thread by the whole-row fallback
+
+__global__ void __launch_bounds__(256)
+k_topk_filter_f32(const float * __restrict__ logits,
+                  TopKResult * __restrict__ out,
+                  LmReduceScratch * __restrict__ scratch,
+                  int32_t vocab_local,
+                  int32_t vocab_offset) {
+    __shared__ int volatile s_over;   // the candidate list is full
+    __shared__ uint32_t     s_cnt;
+    __shared__ int          s_last;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid / kWaveSize;
+    const int lid = tid % kWaveSize;
+
+    const int     i0 = blockIdx.x * (4 * kLmTileFloat4);
+    const int     i1 = min(vocab_local, i0 + 4 * kLmTileFloat4);
+    const float * lt = logits + static_cast<size_t>(t) * vocab_local;
+    LmReduceScratch & sc = scratch[t];
+    TopKResult &     res = out[t];
+
+    const float gmax   = sc.gmax;
+    float       thresh = gmax - 10.0f;
+    if (tid == 0) { s_over = 0; s_last = 0; }
+    __syncthreads();
+
+    const bool row_aligned = (reinterpret_cast<uintptr_t>(lt) & 15u) == 0;
+
+    // Visit every logit in [a0, a1): float4 loads with kLmUnroll in flight per thread when the row
+    // is 16-byte aligned (a0 is a multiple of 4), scalar loads otherwise. A plain strided scalar
+    // loop keeps one load in flight per thread and is latency-bound.
+    auto for_range = [&](int a0, int a1, auto && fn) {
+        if (row_aligned) {
+            const int j1 = a1 >> 2;
+            for (int jb = (a0 >> 2) + tid; jb < j1; jb += 256 * kLmUnroll) {
+                float4 v[kLmUnroll];
+#pragma unroll
+                for (int u = 0; u < kLmUnroll; ++u) {
+                    const int j = jb + u * 256;
+                    v[u] = (j < j1) ? *reinterpret_cast<const float4 *>(lt + j * 4)
+                                    : make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
+                }
+#pragma unroll
+                for (int u = 0; u < kLmUnroll; ++u) {
+                    const int j = jb + u * 256;
+                    if (j < j1) {
+                        const int i = j * 4;
+                        fn(v[u].x, i);
+                        fn(v[u].y, i + 1);
+                        fn(v[u].z, i + 2);
+                        fn(v[u].w, i + 3);
+                    }
+                }
+            }
+            for (int i = (j1 << 2) + tid; i < a1; i += 256) fn(lt[i], i);
+        } else {
+            for (int i = a0 + tid; i < a1; i += 256) fn(lt[i], i);
+        }
+    };
+
+    for_range(i0, i1, [&](float v, int i) {
+        if (v >= thresh) {
+            if (s_over == 0) {
+                const uint32_t slot = atomicAdd(&sc.tk_count, 1u);
+                if (slot < static_cast<uint32_t>(kMaxTopKCands)) {
+                    res.items[slot] = { v, i + vocab_offset };
+                } else {
+                    s_over = 1;   // a full list only has to be detected, not counted
+                }
+            }
+        }
+    });
+
+    // Every thread reaches all the barriers below (there is no early return above).
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const int arrived = __hip_atomic_fetch_add(&sc.tk_arrived, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (arrived == static_cast<int>(gridDim.x) - 1) s_last = 1;
+    }
+    __syncthreads();
+
+    if (s_last) {
+        uint32_t total = sc.tk_count;
+        if (total > static_cast<uint32_t>(kMaxTopKCands)) {
+            // More than kMaxTopKCands candidates (a flat tail): bisect a tighter threshold so the
+            // result is 32..256 exact candidates, with no D2H fallback.
+            float lo = thresh;
+            float hi = gmax;
+            for (int iter = 0; iter < 10; ++iter) {
+                if (tid == 0) s_cnt = 0;
+                __syncthreads();
+                const float mid = 0.5f * (lo + hi);
+                uint32_t lcnt = 0;
+                for_range(0, vocab_local, [&](float v, int) { lcnt += (v >= mid) ? 1u : 0u; });
+                lcnt = static_cast<uint32_t>(warp_reduce_sum(static_cast<float>(lcnt)));
+                if (lid == 0 && lcnt > 0) atomicAdd(&s_cnt, lcnt);
+                __syncthreads();
+                const uint32_t c = s_cnt;
+                if (c <= static_cast<uint32_t>(kMaxTopKCands) && c >= 32u) {
+                    lo = mid;
+                    hi = mid;
+                    break;
+                }
+                if (c > static_cast<uint32_t>(kMaxTopKCands)) lo = mid; else hi = mid;
+            }
+            thresh = hi;
+            if (tid == 0) s_cnt = 0;
+            __syncthreads();
+            for_range(0, vocab_local, [&](float v, int i) {
+                if (v >= thresh) {
+                    const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                    if (slot < static_cast<uint32_t>(kMaxTopKCands)) res.items[slot] = { v, i + vocab_offset };
+                }
+            });
+            __syncthreads();
+            total = s_cnt;
+        }
+        if (tid == 0) {
+            res.count = (total <= static_cast<uint32_t>(kMaxTopKCands)) ? static_cast<int32_t>(total) : -1;
+            __hip_atomic_store(&sc.tk_arrived, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&sc.tk_count, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+}
+
+// Device memory for the self-test: everything allocated through it is freed on destruction.
+struct DevMem {
+    std::vector<void *> bufs;
+    ~DevMem() {
+        for (void * p : bufs) (void)hipFree(p);
+    }
+};
+
+template <typename T>
+T * dev_alloc(DevMem & m, size_t count) {
+    void * p = nullptr;
+    HIP_CHECK(hipMalloc(&p, count * sizeof(T)));
+    m.bufs.push_back(p);
+    return static_cast<T *>(p);
 }
 
 } // namespace
@@ -2370,8 +2744,18 @@ void launch_moe_router_top8(const float * router_w, const float * cur,
                             int32_t * top_ids, float * top_weights,
                             int32_t n_embd, int32_t n_experts,
                             int32_t batch, hipStream_t stream) {
-    hipLaunchKernelGGL(k_moe_router_gemv, dim3((n_experts + 3) / 4, batch), dim3(128), 0, stream,
-                       router_w, cur, router_logits, n_embd, n_experts);
+    // Prefill: one block per (4 experts, token tile) with the expert rows held in registers.
+    constexpr int kRouterIters = ModelConfig::kHiddenSize / (kWaveSize * 4);
+    if (batch > 4 && n_embd == ModelConfig::kHiddenSize) {
+        const int32_t tok_per_block = (batch >= 128) ? 32 : 8;
+        hipLaunchKernelGGL((k_moe_router_gemv_tiled<kRouterIters>),
+                           dim3((n_experts + 3) / 4, (batch + tok_per_block - 1) / tok_per_block),
+                           dim3(128), 0, stream,
+                           router_w, cur, router_logits, n_embd, n_experts, batch, tok_per_block);
+    } else {
+        hipLaunchKernelGGL(k_moe_router_gemv, dim3((n_experts + 3) / 4, batch), dim3(128), 0, stream,
+                           router_w, cur, router_logits, n_embd, n_experts);
+    }
     hipLaunchKernelGGL(k_moe_router_softmax_top8, dim3(batch), dim3(256), 0, stream,
                        router_logits, top_ids, top_weights, n_experts);
 }
@@ -2393,8 +2777,17 @@ void launch_ssm_pre_gdn_slots(const float * qkvz_ba, int32_t total_stride,
                               int32_t conv_dim_local, int32_t ba_offset, int32_t v_local,
                               const float * conv_w, const float * dt_bias, const float * ssm_a,
                               float * conv_state_slots, size_t conv_slot_stride,
+                              int32_t * arrival,
                               float * conv_out, float * gate_out, float * beta_out,
                               const StepParams * d_params, int32_t batch, hipStream_t stream) {
+    if (batch > 4) {
+        const size_t total = (static_cast<size_t>(conv_dim_local) + v_local) * batch;
+        hipLaunchKernelGGL(k_ssm_pre_gdn_parallel, dim3(static_cast<unsigned>((total + 255) / 256)), dim3(256), 0, stream,
+                           qkvz_ba, total_stride, conv_dim_local, ba_offset, v_local,
+                           conv_w, dt_bias, ssm_a, conv_state_slots, conv_slot_stride,
+                           conv_out, gate_out, beta_out, arrival, d_params, batch);
+        return;
+    }
     hipLaunchKernelGGL(k_ssm_pre_gdn_slots, dim3((conv_dim_local + 255) / 256), dim3(256), 0, stream,
                        qkvz_ba, total_stride, conv_dim_local, ba_offset, v_local,
                        conv_w, dt_bias, ssm_a, conv_state_slots, conv_slot_stride,
@@ -2439,9 +2832,14 @@ void launch_qsa_idx_prep_fused(const float * idx_qk_out,
 
 void launch_qsa_score_top512(const float * idx_q, const __half * k_pool_cache,
                              float * idx_scores, int32_t * sel_blocks,
-                             const StepParams * d_params, int32_t max_pools,
+                             const StepParams * d_params, int32_t max_pools, int32_t vis_pools,
                              int32_t batch, hipStream_t stream) {
-    hipLaunchKernelGGL(k_qsa_score_blocks, dim3((max_pools + 3) / 4, batch), dim3(128), 0, stream,
+    // Only the pools that exist at this position have to be scored. The original always launched
+    // (max_pools / 4) x batch blocks: 4.19M blocks per 512-token prefill chunk at ctx 131072,
+    // nearly all of which exited immediately (21 ms per chunk on the 7800 XT).
+    const int32_t pools = std::min(max_pools, std::max(vis_pools, 1));
+    const int32_t gx    = std::min((pools + 3) / 4, kQsaScoreMaxBlocks);
+    hipLaunchKernelGGL(k_qsa_score_blocks, dim3(static_cast<unsigned>(gx), static_cast<unsigned>(batch)), dim3(128), 0, stream,
                        idx_q, k_pool_cache, idx_scores, d_params, max_pools);
     hipLaunchKernelGGL(k_qsa_select_top512, dim3(batch), dim3(256), 0, stream,
                        idx_scores, sel_blocks, d_params, max_pools);
@@ -2510,16 +2908,280 @@ void launch_mtp_eh_prep_q8_1(const float * tok_embd, const float * h_res_hc,
                        tok_embd, h_res_hc, enorm_w, hnorm_w, static_cast<block_q8_1 *>(eh_q8_1), n_embd, hc, eps);
 }
 
-void launch_argmax_f32(const float * logits, ArgmaxResult * out,
-                       int32_t vocab_local, int32_t vocab_offset, int32_t batch, hipStream_t stream) {
-    hipLaunchKernelGGL(k_argmax_f32, dim3(batch), dim3(256), 0, stream,
-                       logits, out, vocab_local, vocab_offset);
+namespace {
+
+// Grid.x of the two vocab-shard passes: one block per tile of the row.
+int32_t lm_tiles(int32_t vocab_local) {
+    const int32_t tile  = 4 * kLmTileFloat4;
+    const int32_t tiles = std::max<int32_t>(1, (vocab_local + tile - 1) / tile);
+    if (tiles > kLmMaxTiles) {
+        std::fprintf(stderr, "lm_tiles: vocab_local=%d requires %d tiles (max %d)\n",
+                     vocab_local, tiles, kLmMaxTiles);
+        std::exit(1);
+    }
+    return tiles;
 }
 
-void launch_topk_filter_f32(const float * logits, TopKResult * out,
+} // namespace
+
+// `scratch` holds kMaxBatch rows and must be zero-initialised once; the kernels reset their
+// counters themselves. launch_argmax_f32 publishes the row maximum that launch_topk_filter_f32
+// reads, so the two have to stay in this order on the stream.
+void launch_argmax_f32(const float * logits, ArgmaxResult * out, LmReduceScratch * scratch,
+                       int32_t vocab_local, int32_t vocab_offset, int32_t batch, hipStream_t stream) {
+    const dim3 grid(static_cast<unsigned>(lm_tiles(vocab_local)), static_cast<unsigned>(batch));
+    hipLaunchKernelGGL(k_argmax_f32, grid, dim3(256), 0, stream,
+                       logits, out, scratch, vocab_local, vocab_offset);
+}
+
+void launch_topk_filter_f32(const float * logits, TopKResult * out, LmReduceScratch * scratch,
                             int32_t vocab_local, int32_t vocab_offset, int32_t batch, hipStream_t stream) {
-    hipLaunchKernelGGL(k_topk_filter_f32, dim3(batch), dim3(256), 0, stream,
-                       logits, out, vocab_local, vocab_offset);
+    const dim3 grid(static_cast<unsigned>(lm_tiles(vocab_local)), static_cast<unsigned>(batch));
+    hipLaunchKernelGGL(k_topk_filter_f32, grid, dim3(256), 0, stream,
+                       logits, out, scratch, vocab_local, vocab_offset);
+}
+
+// ============================================================================
+// GPU equivalence self-test (run by --test-wtile on every device)
+// ============================================================================
+bool run_v2_ops_self_test(int dev) {
+    hipStream_t stream = nullptr;
+    HIP_CHECK(hipStreamCreate(&stream));
+
+    DevMem mem;
+
+    bool ok = true;
+    auto fail = [&](const char * what) {
+        std::fprintf(stderr, "[v2_ops_test] FAIL dev=%d: %s\n", dev, what);
+        ok = false;
+    };
+    auto upload   = [&](void * dst, const void * src, size_t bytes) { HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, stream)); };
+    auto download = [&](void * dst, const void * src, size_t bytes) { HIP_CHECK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream)); };
+    auto sync     = [&]() { HIP_CHECK(hipStreamSynchronize(stream)); };
+    auto same     = [&](const void * a, const void * b, size_t bytes, const char * what) {
+        if (std::memcmp(a, b, bytes) != 0) fail(what);
+    };
+
+    std::mt19937 rng(20261217);
+    auto rand_f = [&](float scale) { return (static_cast<float>(rng() % 4001) - 2000.0f) * (scale / 2000.0f); };
+    // Truncated float -> binary16 bits (test data only; magnitudes below the subnormal range become 0).
+    auto f16_bits = [](float f) {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(x));
+        const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000u);
+        const int32_t e = static_cast<int32_t>((x >> 23) & 0xFFu) - 112;
+        if (e <= 0) return sign;
+        if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | ((x & 0x7FFFFFu) >> 13));
+    };
+
+    // 1. Router GEMM: k_moe_router_gemv_tiled (batch > 4) against k_moe_router_gemv.
+    {
+        constexpr int NE = 2048, NEX = 256;
+        for (int batch : { 5, 33, 512 }) {
+            std::vector<float> h_w(static_cast<size_t>(NEX) * NE), h_x(static_cast<size_t>(batch) * NE);
+            for (auto & v : h_w) v = rand_f(0.05f);
+            for (auto & v : h_x) v = rand_f(1.0f);
+            const float * d_w   = dev_alloc<float>(mem, h_w.size());
+            const float * d_x   = dev_alloc<float>(mem, h_x.size());
+            float * d_ref       = dev_alloc<float>(mem, static_cast<size_t>(batch) * NEX);
+            float * d_new       = dev_alloc<float>(mem, static_cast<size_t>(batch) * NEX);
+            upload(const_cast<float *>(d_w), h_w.data(), h_w.size() * sizeof(float));
+            upload(const_cast<float *>(d_x), h_x.data(), h_x.size() * sizeof(float));
+            hipLaunchKernelGGL(k_moe_router_gemv, dim3(NEX / 4, batch), dim3(128), 0, stream,
+                               d_w, d_x, d_ref, NE, NEX);
+            const int tpb = (batch >= 128) ? 32 : 8;
+            hipLaunchKernelGGL((k_moe_router_gemv_tiled<NE / (kWaveSize * 4)>),
+                               dim3(NEX / 4, (batch + tpb - 1) / tpb), dim3(128), 0, stream,
+                               d_w, d_x, d_new, NE, NEX, batch, tpb);
+            sync();
+            std::vector<float> ref(static_cast<size_t>(batch) * NEX), got(ref.size());
+            download(ref.data(), d_ref, ref.size() * sizeof(float));
+            download(got.data(), d_new, got.size() * sizeof(float));
+            same(ref.data(), got.data(), ref.size() * sizeof(float), "k_moe_router_gemv_tiled is not bit-exact");
+        }
+    }
+
+    // 2. SSM conv: the parallel kernel (batch > 4) against the sequential one, slot state included.
+    {
+        constexpr int CONV = 5120, VL = 20;
+        const int    total_stride = CONV + VL * ModelConfig::kSsmStateSize + 2 * VL;
+        const size_t slot_stride  = static_cast<size_t>(CONV) * (ModelConfig::kSsmConvKernel - 1);
+        for (int batch : { 5, 130, 512 }) {
+            std::vector<float> h_q(static_cast<size_t>(batch) * total_stride), h_cw(static_cast<size_t>(CONV) * 4);
+            std::vector<float> h_dt(VL), h_a(VL), h_slots(4 * slot_stride);
+            for (auto & v : h_q) v = rand_f(1.0f);
+            for (auto & v : h_cw) v = rand_f(0.5f);
+            for (auto & v : h_dt) v = rand_f(0.2f);
+            for (auto & v : h_a) v = 0.25f * static_cast<float>(rng() % 8 + 1);
+            for (auto & v : h_slots) v = rand_f(1.0f);
+
+            StepParams sp{};
+            sp.pos_start = 4096;
+            sp.in_slot   = 2;
+            for (int i = 0; i < 4; ++i) sp.out_slots[i] = (2 + i) & 3;
+
+            const size_t n_co = static_cast<size_t>(batch) * CONV, n_gb = static_cast<size_t>(batch) * VL;
+            const float * d_q  = dev_alloc<float>(mem, h_q.size());
+            const float * d_cw = dev_alloc<float>(mem, h_cw.size());
+            const float * d_dt = dev_alloc<float>(mem, h_dt.size());
+            const float * d_a  = dev_alloc<float>(mem, h_a.size());
+            float * d_slots_ref = dev_alloc<float>(mem, h_slots.size());
+            float * d_slots_new = dev_alloc<float>(mem, h_slots.size());
+            float * d_co_ref = dev_alloc<float>(mem, n_co), * d_co_new = dev_alloc<float>(mem, n_co);
+            float * d_g_ref  = dev_alloc<float>(mem, n_gb), * d_g_new  = dev_alloc<float>(mem, n_gb);
+            float * d_b_ref  = dev_alloc<float>(mem, n_gb), * d_b_new  = dev_alloc<float>(mem, n_gb);
+            StepParams * d_sp = dev_alloc<StepParams>(mem, 1);
+            int32_t * d_arrival = dev_alloc<int32_t>(mem, 1);
+            upload(const_cast<float *>(d_q), h_q.data(), h_q.size() * sizeof(float));
+            upload(const_cast<float *>(d_cw), h_cw.data(), h_cw.size() * sizeof(float));
+            upload(const_cast<float *>(d_dt), h_dt.data(), h_dt.size() * sizeof(float));
+            upload(const_cast<float *>(d_a), h_a.data(), h_a.size() * sizeof(float));
+            upload(d_slots_ref, h_slots.data(), h_slots.size() * sizeof(float));
+            upload(d_slots_new, h_slots.data(), h_slots.size() * sizeof(float));
+            upload(d_sp, &sp, sizeof(sp));
+            HIP_CHECK(hipMemsetAsync(d_arrival, 0, sizeof(int32_t), stream));
+
+            hipLaunchKernelGGL(k_ssm_pre_gdn_slots, dim3((CONV + 255) / 256), dim3(256), 0, stream,
+                               d_q, total_stride, CONV, CONV, VL, d_cw, d_dt, d_a, d_slots_ref, slot_stride,
+                               d_co_ref, d_g_ref, d_b_ref, d_sp, batch);
+            launch_ssm_pre_gdn_slots(d_q, total_stride, CONV, CONV, VL, d_cw, d_dt, d_a, d_slots_new, slot_stride,
+                                     d_arrival, d_co_new, d_g_new, d_b_new, d_sp, batch, stream);
+            sync();
+            std::vector<float> co_ref(n_co), co_new(n_co), g_ref(n_gb), g_new(n_gb), b_ref(n_gb), b_new(n_gb);
+            std::vector<float> slots_ref(h_slots.size()), slots_new(h_slots.size());
+            download(co_ref.data(), d_co_ref, n_co * sizeof(float));
+            download(co_new.data(), d_co_new, n_co * sizeof(float));
+            download(g_ref.data(), d_g_ref, n_gb * sizeof(float));
+            download(g_new.data(), d_g_new, n_gb * sizeof(float));
+            download(b_ref.data(), d_b_ref, n_gb * sizeof(float));
+            download(b_new.data(), d_b_new, n_gb * sizeof(float));
+            download(slots_ref.data(), d_slots_ref, h_slots.size() * sizeof(float));
+            download(slots_new.data(), d_slots_new, h_slots.size() * sizeof(float));
+            int32_t arrival = -1;
+            download(&arrival, d_arrival, sizeof(arrival));
+            same(co_ref.data(), co_new.data(), n_co * sizeof(float), "k_ssm_pre_gdn_parallel conv output is not bit-exact");
+            same(g_ref.data(), g_new.data(), n_gb * sizeof(float), "k_ssm_pre_gdn_parallel gate is not bit-exact");
+            same(b_ref.data(), b_new.data(), n_gb * sizeof(float), "k_ssm_pre_gdn_parallel beta is not bit-exact");
+            same(slots_ref.data(), slots_new.data(), h_slots.size() * sizeof(float), "k_ssm_pre_gdn_parallel leaves a different conv state");
+            if (arrival != 0) fail("k_ssm_pre_gdn_parallel did not reset its arrival counter");
+        }
+    }
+
+    // 3. argmax + top-k: the tiled passes against the two reference scans.
+    {
+        constexpr int batch = 4;
+        auto canon = [](const TopKResult & r) {
+            std::vector<std::pair<int32_t, uint32_t>> v;
+            const int n = std::clamp(r.count, 0, static_cast<int>(kMaxTopKCands));
+            for (int i = 0; i < n; ++i) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &r.items[i].val, sizeof(bits));
+                v.emplace_back(r.items[i].idx, bits);
+            }
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        for (int vocab : { 158976, 89344, 4098 }) {   // 4098: scalar tail and unaligned odd rows
+            std::vector<float> h(static_cast<size_t>(batch) * vocab);
+            for (int t = 0; t < batch; ++t) {
+                float * row = h.data() + static_cast<size_t>(t) * vocab;
+                if (t == 0) {        // narrow background + 40 spikes: fewer than 256 candidates
+                    for (int i = 0; i < vocab; ++i) row[i] = rand_f(0.3f);
+                    for (int k = 0; k < 40; ++k) row[k * 3] = 20.0f - 0.3f * k;
+                } else {
+                    for (int i = 0; i < vocab; ++i) row[i] = rand_f(8.0f);
+                    const float mx = *std::max_element(row, row + vocab);
+                    if (t == 1) {    // flat tail: more than 256 candidates, exercises the bisection
+                        for (int k = 0; k < 400; ++k) row[rng() % vocab] = mx - static_cast<float>(rng() % 50) * 0.1f;
+                    } else if (t == 2) {   // exact ties on the maximum: the lowest index must win
+                        for (int k = 0; k < 5; ++k) row[rng() % vocab] = mx;
+                    } else {               // constant row: the candidate count overflows even after bisection
+                        std::fill(row, row + vocab, 1.5f);
+                    }
+                }
+            }
+            const float * d_log   = dev_alloc<float>(mem, h.size());
+            ArgmaxResult * d_am_ref = dev_alloc<ArgmaxResult>(mem, batch);
+            ArgmaxResult * d_am_new = dev_alloc<ArgmaxResult>(mem, batch);
+            TopKResult * d_tk_ref   = dev_alloc<TopKResult>(mem, batch);
+            TopKResult * d_tk_new   = dev_alloc<TopKResult>(mem, batch);
+            upload(const_cast<float *>(d_log), h.data(), h.size() * sizeof(float));
+            hipLaunchKernelGGL(k_argmax_f32_ref, dim3(batch), dim3(256), 0, stream, d_log, d_am_ref, vocab, 0);
+            hipLaunchKernelGGL(k_topk_filter_f32_ref, dim3(batch), dim3(256), 0, stream, d_log, d_tk_ref, vocab, 0);
+            LmReduceScratch * d_sc = dev_alloc<LmReduceScratch>(mem, batch);
+            HIP_CHECK(hipMemsetAsync(d_sc, 0, batch * sizeof(LmReduceScratch), stream));
+            launch_argmax_f32(d_log, d_am_new, d_sc, vocab, 0, batch, stream);
+            launch_topk_filter_f32(d_log, d_tk_new, d_sc, vocab, 0, batch, stream);
+            // A second round without re-zeroing: the kernels must have reset their counters.
+            HIP_CHECK(hipMemsetAsync(d_am_new, 0, batch * sizeof(ArgmaxResult), stream));
+            HIP_CHECK(hipMemsetAsync(d_tk_new, 0, batch * sizeof(TopKResult), stream));
+            launch_argmax_f32(d_log, d_am_new, d_sc, vocab, 0, batch, stream);
+            launch_topk_filter_f32(d_log, d_tk_new, d_sc, vocab, 0, batch, stream);
+            sync();
+            std::vector<ArgmaxResult> am_ref(batch), am_new(batch);
+            std::vector<TopKResult> tk_ref(batch), tk_new(batch);
+            download(am_ref.data(), d_am_ref, batch * sizeof(ArgmaxResult));
+            download(am_new.data(), d_am_new, batch * sizeof(ArgmaxResult));
+            download(tk_ref.data(), d_tk_ref, batch * sizeof(TopKResult));
+            download(tk_new.data(), d_tk_new, batch * sizeof(TopKResult));
+            for (int t = 0; t < batch; ++t) {
+                same(&am_ref[t], &am_new[t], sizeof(ArgmaxResult), "the tiled argmax/top-k returns a different argmax");
+                if (tk_ref[t].count != tk_new[t].count) {
+                    fail("the tiled argmax/top-k returns a different candidate count");
+                    continue;
+                }
+                if (tk_ref[t].count >= 0 && canon(tk_ref[t]) != canon(tk_new[t])) {
+                    fail("the tiled argmax/top-k returns a different candidate set");
+                }
+            }
+        }
+    }
+
+    // 4. Indexer scoring with a strided (small) grid against the full grid.
+    {
+        constexpr int MAXP = 4096, B = 2, D = ModelConfig::kIndexerHeadDim;
+        for (int pos : { 1000, 9000 }) {   // 1000: every pool block exits early; 9000: 2251 visible pools
+            std::vector<float> h_q(static_cast<size_t>(B) * ModelConfig::kIndexerHeads * D);
+            std::vector<uint16_t> h_k(static_cast<size_t>(MAXP) * D);
+            for (auto & v : h_q) v = rand_f(1.0f);
+            for (auto & v : h_k) v = f16_bits(rand_f(1.0f));
+            const std::vector<float> sentinel(static_cast<size_t>(B) * MAXP, 7.0f);
+            StepParams sp{};
+            sp.pos_start = pos;
+            const float * d_q     = dev_alloc<float>(mem, h_q.size());
+            const __half * d_k    = dev_alloc<__half>(mem, h_k.size());
+            float * d_ref         = dev_alloc<float>(mem, sentinel.size());
+            float * d_new         = dev_alloc<float>(mem, sentinel.size());
+            StepParams * d_sp     = dev_alloc<StepParams>(mem, 1);
+            upload(const_cast<float *>(d_q), h_q.data(), h_q.size() * sizeof(float));
+            upload(const_cast<__half *>(d_k), h_k.data(), h_k.size() * sizeof(uint16_t));
+            upload(d_sp, &sp, sizeof(sp));
+            upload(d_ref, sentinel.data(), sentinel.size() * sizeof(float));
+            hipLaunchKernelGGL(k_qsa_score_blocks, dim3(MAXP / 4, B), dim3(128), 0, stream,
+                               d_q, d_k, d_ref, d_sp, MAXP);
+            std::vector<float> ref(sentinel.size());
+            sync();
+            download(ref.data(), d_ref, ref.size() * sizeof(float));
+            for (int gx : { 1, 7, 2048 }) {
+                upload(d_new, sentinel.data(), sentinel.size() * sizeof(float));
+                hipLaunchKernelGGL(k_qsa_score_blocks, dim3(gx, B), dim3(128), 0, stream,
+                                   d_q, d_k, d_new, d_sp, MAXP);
+                std::vector<float> got(ref.size());
+                sync();
+                download(got.data(), d_new, got.size() * sizeof(float));
+                same(ref.data(), got.data(), ref.size() * sizeof(float),
+                     "k_qsa_score_blocks result depends on the grid size");
+            }
+        }
+    }
+
+    HIP_CHECK(hipStreamDestroy(stream));
+    if (ok) {
+        std::fprintf(stderr, "[v2_ops_test] PASS dev=%d: router GEMV, SSM conv, argmax, top-k "
+                             "and the QSA score grid are bit-exact with the reference kernels\n", dev);
+    }
+    return ok;
 }
 
 } // namespace qwen4

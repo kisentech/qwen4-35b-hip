@@ -55,6 +55,70 @@ void hip_free_void(void *& p) {
     }
 }
 
+// Adaptive MTP draft depth. The best depth depends on the text (three drafts are cheapest for
+// code, where drafts are almost always accepted, and on prose the extra draft and the larger
+// verify batch cost more than they return) and on the kernel speeds, so nothing is modelled:
+// every cycle feeds its tokens and its wall time into an exponentially smoothed sum for the depth
+// it ran at, and the depth with the best tokens per millisecond is used. Untried depths would
+// never be learned, so every kProbeEvery-th cycle probes another depth, round-robin.
+struct MtpDepthPolicy {
+    static constexpr int    kMaxDepth   = 3;
+    static constexpr double kAlpha      = 0.1;   // smoothing of tokens and milliseconds per depth
+    static constexpr int    kProbeEvery = 8;     // every k-th cycle runs another depth
+    static constexpr double kSwitchGain = 1.03;  // change depth only above this rate ratio
+
+    double tok_ema[kMaxDepth + 1] = {};  // smoothed tokens per cycle, per depth (index 0 unused)
+    double ms_ema [kMaxDepth + 1] = {};  // smoothed cycle wall time
+    int    cycles   = 0;
+    int    next_try = 1;                 // round-robin pointer of the probe cycles
+
+    // Depth of the next cycle. The first cycle runs the maximum so that there is a measurement.
+    int begin_cycle(int max_depth, int current) {
+        if (cycles < 1) return max_depth;
+        current = std::clamp(current, 1, max_depth);
+        ++cycles;
+        if (max_depth > 1 && cycles % kProbeEvery == 0) {
+            do {
+                next_try = next_try % max_depth + 1;
+            } while (next_try == current);
+            return next_try;
+        }
+        return choose(max_depth, current);
+    }
+
+    // Result of a cycle that ran at `depth` and produced `tokens` (accepted drafts + bonus).
+    void end_cycle(int depth, int tokens, double cycle_ms) {
+        if (cycles < 1) {
+            // First measurement: seed every depth with it, so untried depths look as good as the
+            // tried one until a probe says otherwise.
+            for (int d = 1; d <= kMaxDepth; ++d) {
+                tok_ema[d] = tokens;
+                ms_ema[d]  = cycle_ms;
+            }
+            cycles = 1;
+            return;
+        }
+        tok_ema[depth] = (1.0 - kAlpha) * tok_ema[depth] + kAlpha * tokens;
+        ms_ema[depth]  = (1.0 - kAlpha) * ms_ema[depth]  + kAlpha * cycle_ms;
+    }
+
+    int choose(int max_depth, int current) const {
+        current = std::clamp(current, 1, max_depth);
+        int    best      = current;
+        double cur_rate  = tok_ema[current] / std::max(ms_ema[current], 1e-9);
+        double best_rate = cur_rate;
+        for (int d = 1; d <= max_depth; ++d) {
+            if (ms_ema[d] <= 0.0) continue;
+            const double r = tok_ema[d] / ms_ema[d];
+            if (r > best_rate) {
+                best      = d;
+                best_rate = r;
+            }
+        }
+        return (best != current && best_rate > cur_rate * kSwitchGain) ? best : current;
+    }
+};
+
 } // namespace
 
 Engine::~Engine() {
@@ -97,6 +161,8 @@ void Engine::destroy() {
         (void)hipSetDevice(dev);
         hip_free_ptr(rt.d_params);
         hip_free_ptr(rt.d_tokens);
+        hip_free_ptr(rt.d_arrival);
+        hip_free_ptr(rt.d_lm_scratch);
         hip_free_ptr(rt.k_cache);
         hip_free_ptr(rt.v_cache);
         hip_free_ptr(rt.idx_k_raw_ring);
@@ -246,6 +312,10 @@ bool Engine::init(const ModelWeights & weights, int32_t max_ctx, bool use_graphs
 
         rt.d_params = hip_alloc<StepParams>(1);
         rt.d_tokens = hip_alloc<int32_t>(B);
+        rt.d_arrival = hip_alloc<int32_t>(1);
+        HIP_CHECK(hipMemsetAsync(rt.d_arrival, 0, sizeof(int32_t), rt.stream));
+        rt.d_lm_scratch = hip_alloc<LmReduceScratch>(4);
+        HIP_CHECK(hipMemsetAsync(rt.d_lm_scratch, 0, 4 * sizeof(LmReduceScratch), rt.stream));
 
         // KV & QSA caches (10 trunk full-attn layers, 1 KV head per GPU)
         const size_t kv_layer_elems = static_cast<size_t>(max_ctx_) * rt.attn_kv_local * ModelConfig::kHeadDim;
@@ -552,7 +622,11 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
         __half * idx_raw_l   = is_mtp_block ? rt.mtp_idx_k_raw_ring   : (rt.idx_k_raw_ring + local_idx * raw_stride_layer);
         __half * idx_pool_l  = is_mtp_block ? rt.mtp_idx_k_pool_cache : (rt.idx_k_pool_cache + local_idx * pool_stride_layer);
 
-        // 3a. QSA Indexer (replicated, BF16)
+        // 3a. QSA Indexer (replicated, BF16). Only the pools that exist at this position are scored.
+        const int32_t max_pools = max_ctx_ / ModelConfig::kIndexerKPool;
+        const int32_t vis_pools = (pos_hint_ >= 0)
+            ? std::min(max_pools, (pos_hint_ + batch) >> 2)
+            : max_pools;
         launch_gemv_bf16(lw.index_qk_proj, rt.cur, /*x_is_bf16=*/false, rt.idx_qk_out, batch, rt.stream);
         launch_qsa_idx_prep_fused(rt.idx_qk_out,
                                   static_cast<const float *>(lw.index_q_norm.ptr),
@@ -560,7 +634,7 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                   rt.idx_q, idx_raw_l, idx_pool_l,
                                   rt.d_params, ModelConfig::kRmsEps, batch, rt.stream);
         launch_qsa_score_top512(rt.idx_q, idx_pool_l, rt.idx_scores, rt.idx_sel_blocks,
-                                rt.d_params, max_ctx_ / ModelConfig::kIndexerKPool, batch, rt.stream);
+                                rt.d_params, max_pools, vis_pools, batch, rt.stream);
 
         // 3b. Fused QKV projection + norm/RoPE/cache-write
         launch_wtile_matmul(lw.attn_qkv, rt.cur_q8, rt.attn_qkv, nullptr, batch, rt.stream);
@@ -602,6 +676,7 @@ void Engine::run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t
                                  static_cast<const float *>(lw.ssm_dt_bias.ptr),
                                  static_cast<const float *>(lw.ssm_a.ptr),
                                  rt.conv_state_slots + conv_layer_off, rt.conv_slot_stride,
+                                 rt.d_arrival,
                                  rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta,
                                  rt.d_params, batch, rt.stream);
 
@@ -707,8 +782,8 @@ void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool 
         }
         run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, batch, /*has_inject=*/false, rt.res_hc);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, batch, rt.stream);
-        launch_argmax_f32(rt.logits, rt.d_argmax, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
-        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
+        launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
+        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
     } else {
         float * last_hc = rt.res_hc + static_cast<size_t>(batch - 1) * ModelConfig::kHcDim;
         if (rt.mtp_h_buf) {
@@ -718,8 +793,8 @@ void Engine::run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool 
         }
         run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, 1, /*has_inject=*/false, last_hc);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, 1, rt.stream);
-        launch_argmax_f32(rt.logits, rt.d_argmax, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
-        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
+        launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
+        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
     }
 }
 
@@ -757,13 +832,14 @@ void Engine::run_mtp_step_dev(int dev, int32_t batch, bool use_params_tokens, bo
     if (compute_logits) {
         run_hc_mix(dev, mtp.hc_head_norm, mtp.hc_head_down, mtp.hc_head_up, batch, /*has_inject=*/false, rt.mtp_res_hc);
         launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, batch, rt.stream);
-        launch_argmax_f32(rt.logits, rt.d_argmax, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
-        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
+        launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
+        launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, batch, rt.stream);
     }
 }
 
 void Engine::capture_graphs() {
     destroy_graphs();
+    pos_hint_ = -1;
 
     for (int b = 1; b <= 4; ++b) {
         for (int dev = 0; dev < 2; ++dev) {
@@ -808,6 +884,7 @@ void Engine::capture_graphs() {
 
 void Engine::forward_batch(const int32_t * tokens, int32_t batch, bool sync_all_logits) {
     const int32_t start_pos = pos_;
+    pos_hint_ = start_pos;
     for (int32_t i = 0; i < batch; ++i) {
         token_history_.push_back(tokens[i]);
     }
@@ -833,7 +910,10 @@ void Engine::forward_batch(const int32_t * tokens, int32_t batch, bool sync_all_
     const bool use_graph = (graphs_ready_ && batch <= 4 && sync_all_logits);
 
     // 3. Upload params, tokens (if non-graph), and PLE BF16 to both GPUs, then launch BOTH concurrently!
-    for (int dev = 0; dev < 2; ++dev) {
+    //    GPU 1 goes first: GPU 0's first kernel spins until GPU 1's embedding broadcast arrives, so
+    //    the time the host spends enqueueing GPU 1 after GPU 0 would be GPU 0 idle time.
+    for (int k = 0; k < 2; ++k) {
+        const int dev = 1 - k;
         HIP_CHECK(hipSetDevice(dev));
         auto & rt = rt_[dev];
         HIP_CHECK(hipMemcpyAsync(rt.d_params, &sp, sizeof(StepParams), hipMemcpyHostToDevice, rt.stream));
@@ -874,13 +954,16 @@ void Engine::forward_batch(const int32_t * tokens, int32_t batch, bool sync_all_
 
 void Engine::run_mtp_catchup_async(const int32_t * tokens, int32_t batch, int32_t start_mtp_pos) {
     if (!has_mtp() || batch <= 0 || batch > 3) return;
+    pos_hint_ = start_mtp_pos;
     StepParams sp{};
     sp.pos_start   = start_mtp_pos;
     sp.ar_seq_base = ar_seq_base_;
     ar_seq_base_  += 8u;
     for (int i = 0; i < batch; ++i) sp.tokens[i] = tokens[i];
 
-    for (int dev = 0; dev < 2; ++dev) {
+    // GPU 1 first, see forward_batch.
+    for (int k = 0; k < 2; ++k) {
+        const int dev = 1 - k;
         HIP_CHECK(hipSetDevice(dev));
         auto & rt = rt_[dev];
         HIP_CHECK(hipMemcpyAsync(rt.d_params, &sp, sizeof(StepParams), hipMemcpyHostToDevice, rt.stream));
@@ -1113,7 +1196,10 @@ void Engine::profile_decode_step() {
         return evs[dev].back();
     };
 
-    for (int dev = 0; dev < 2; ++dev) {
+    // GPU 1 first, as in forward_batch: GPU 0's first kernel waits for GPU 1's embedding
+    // broadcast, so enqueueing GPU 0 first would show up here as a bogus "bcast" cost.
+    for (int k = 0; k < 2; ++k) {
+        const int dev = 1 - k;
         HIP_CHECK(hipSetDevice(dev));
         auto & rt = rt_[dev];
         const auto & gw = weights_->gpu(dev);
@@ -1169,7 +1255,8 @@ void Engine::profile_decode_step() {
                     launch_gemv_bf16(lw.index_qk_proj, rt.cur, false, rt.idx_qk_out, 1, rt.stream);
                     launch_qsa_idx_prep_fused(rt.idx_qk_out, static_cast<const float *>(lw.index_q_norm.ptr), static_cast<const float *>(lw.index_k_norm.ptr),
                                               rt.idx_q, ir, ip, rt.d_params, ModelConfig::kRmsEps, 1, rt.stream);
-                    launch_qsa_score_top512(rt.idx_q, ip, rt.idx_scores, rt.idx_sel_blocks, rt.d_params, max_ctx_ / ModelConfig::kIndexerKPool, 1, rt.stream);
+                    launch_qsa_score_top512(rt.idx_q, ip, rt.idx_scores, rt.idx_sel_blocks, rt.d_params, max_ctx_ / ModelConfig::kIndexerKPool,
+                                            std::min<int32_t>(max_ctx_ / ModelConfig::kIndexerKPool, (start_pos + 1) >> 2), 1, rt.stream);
                     launch_wtile_matmul(lw.attn_qkv, rt.cur_q8, rt.attn_qkv, nullptr, 1, rt.stream);
                     launch_full_attn_prep_fused(rt.attn_qkv, static_cast<const float *>(lw.attn_q_norm.ptr), static_cast<const float *>(lw.attn_k_norm.ptr),
                                                 rt.attn_q, rt.attn_gate, kc, vc, rt.attn_q_local, rt.attn_kv_local, rt.d_params, ModelConfig::kRmsEps, 1, rt.stream);
@@ -1185,7 +1272,7 @@ void Engine::profile_decode_step() {
                     launch_wtile_matmul(lw.attn_qkvz_ba, rt.cur_q8, rt.attn_qkvz_ba, nullptr, 1, rt.stream);
                     launch_ssm_pre_gdn_slots(rt.attn_qkvz_ba, ts, rt.ssm_conv_dim, bao, rt.ssm_v_local,
                                              static_cast<const float *>(lw.ssm_conv1d.ptr), static_cast<const float *>(lw.ssm_dt_bias.ptr), static_cast<const float *>(lw.ssm_a.ptr),
-                                             rt.conv_state_slots + co, rt.conv_slot_stride, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, 1, rt.stream);
+                                             rt.conv_state_slots + co, rt.conv_slot_stride, rt.d_arrival, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, 1, rt.stream);
                     launch_gdn_decode_qwen4_slots(rt.ssm_conv_out, rt.attn_qkvz_ba, ts, zo, rt.ssm_gate, rt.ssm_beta, static_cast<const float *>(lw.ssm_norm.ptr),
                                                   rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, 1, ModelConfig::kRmsEps, rt.stream);
                     launch_quantize_q8_1(rt.ssm_out, rt.ssm_out_q8, rt.ssm_v_local * ModelConfig::kSsmStateSize, 1, rt.stream);
@@ -1237,8 +1324,8 @@ void Engine::profile_decode_step() {
             HIP_CHECK(hipEventRecord(e.a, rt.stream));
             run_hc_mix(dev, gw.output_hc_norm, gw.output_hc_down, gw.output_hc_up, 1, false, rt.res_hc);
             launch_wtile_matmul(gw.output, rt.cur_q8, rt.logits, nullptr, 1, rt.stream);
-            launch_argmax_f32(rt.logits, rt.d_argmax, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
-            launch_topk_filter_f32(rt.logits, rt.d_topk, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
+            launch_argmax_f32(rt.logits, rt.d_argmax, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
+            launch_topk_filter_f32(rt.logits, rt.d_topk, rt.d_lm_scratch, rt.vocab_local, rt.vocab_offset, 1, rt.stream);
             HIP_CHECK(hipEventRecord(e.b, rt.stream));
         }
     }
@@ -1312,7 +1399,10 @@ void Engine::profile_prefill_chunk(int32_t batch) {
         return evs[dev].back();
     };
 
-    for (int dev = 0; dev < 2; ++dev) {
+    // GPU 1 first, as in forward_batch: GPU 0's first kernel waits for GPU 1's embedding
+    // broadcast, so enqueueing GPU 0 first would show up here as a bogus "bcast" cost.
+    for (int k = 0; k < 2; ++k) {
+        const int dev = 1 - k;
         HIP_CHECK(hipSetDevice(dev));
         auto & rt = rt_[dev];
         const auto & gw = weights_->gpu(dev);
@@ -1369,7 +1459,8 @@ void Engine::profile_prefill_chunk(int32_t batch) {
                     launch_gemv_bf16(lw.index_qk_proj, rt.cur, false, rt.idx_qk_out, batch, rt.stream);
                     launch_qsa_idx_prep_fused(rt.idx_qk_out, static_cast<const float *>(lw.index_q_norm.ptr), static_cast<const float *>(lw.index_k_norm.ptr),
                                               rt.idx_q, ir, ip, rt.d_params, ModelConfig::kRmsEps, batch, rt.stream);
-                    launch_qsa_score_top512(rt.idx_q, ip, rt.idx_scores, rt.idx_sel_blocks, rt.d_params, max_ctx_ / ModelConfig::kIndexerKPool, batch, rt.stream);
+                    launch_qsa_score_top512(rt.idx_q, ip, rt.idx_scores, rt.idx_sel_blocks, rt.d_params, max_ctx_ / ModelConfig::kIndexerKPool,
+                                            std::min<int32_t>(max_ctx_ / ModelConfig::kIndexerKPool, (start_pos + batch) >> 2), batch, rt.stream);
                     launch_wtile_matmul(lw.attn_qkv, rt.cur_q8, rt.attn_qkv, nullptr, batch, rt.stream);
                     launch_full_attn_prep_fused(rt.attn_qkv, static_cast<const float *>(lw.attn_q_norm.ptr), static_cast<const float *>(lw.attn_k_norm.ptr),
                                                 rt.attn_q, rt.attn_gate, kc, vc, rt.attn_q_local, rt.attn_kv_local, rt.d_params, ModelConfig::kRmsEps, batch, rt.stream);
@@ -1385,7 +1476,7 @@ void Engine::profile_prefill_chunk(int32_t batch) {
                     launch_wtile_matmul(lw.attn_qkvz_ba, rt.cur_q8, rt.attn_qkvz_ba, nullptr, batch, rt.stream);
                     launch_ssm_pre_gdn_slots(rt.attn_qkvz_ba, ts, rt.ssm_conv_dim, bao, rt.ssm_v_local,
                                              static_cast<const float *>(lw.ssm_conv1d.ptr), static_cast<const float *>(lw.ssm_dt_bias.ptr), static_cast<const float *>(lw.ssm_a.ptr),
-                                             rt.conv_state_slots + co, rt.conv_slot_stride, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, batch, rt.stream);
+                                             rt.conv_state_slots + co, rt.conv_slot_stride, rt.d_arrival, rt.ssm_conv_out, rt.ssm_gate, rt.ssm_beta, rt.d_params, batch, rt.stream);
                     launch_gdn_decode_qwen4_slots(rt.ssm_conv_out, rt.attn_qkvz_ba, ts, zo, rt.ssm_gate, rt.ssm_beta, static_cast<const float *>(lw.ssm_norm.ptr),
                                                   rt.ssm_state_slots + so, rt.ssm_slot_stride, rt.ssm_out, rt.ssm_k_local, rt.ssm_v_local, rt.d_params, batch, ModelConfig::kRmsEps, rt.stream);
                     launch_quantize_q8_1(rt.ssm_out, rt.ssm_out_q8, rt.ssm_v_local * ModelConfig::kSsmStateSize, batch, rt.stream);
@@ -1496,12 +1587,22 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
         return generated;
     }
 
-    const int32_t mtp_d = (has_mtp() && sp.mtp_depth > 0) ? std::min(sp.mtp_depth, 3) : 0;
+    const int32_t mtp_max = (has_mtp() && sp.mtp_depth > 0) ? std::min(sp.mtp_depth, 3) : 0;
     mtp_pos_ = 0;
+
+    // Draft depth of the current cycle: always mtp_max when fixed, otherwise chosen by the
+    // policy from the throughput of the cycles run so far.
+    MtpDepthPolicy depth_policy;
+    int32_t mtp_d = mtp_max;
+    Clock::time_point cycle_t0  = Clock::now();
+    int32_t           cycle_depth  = 0;   // depth of the cycle in progress (0 before the first)
+    int32_t           cycle_tokens = 0;   // tokens it produced
 
     const auto t_dec0 = Clock::now();
 
-    while (static_cast<int32_t>(generated.size()) < sp.max_tokens && pos_ + mtp_d + 1 < max_ctx_) {
+    while (static_cast<int32_t>(generated.size()) < sp.max_tokens && pos_ + 1 < max_ctx_) {
+        mtp_d = mtp_max;
+        while (mtp_d > 0 && pos_ + mtp_d + 1 >= max_ctx_) --mtp_d;   // room for the verify batch
         if (mtp_d == 0) {
             forward_batch(&next_tok, 1, /*sync_all_logits=*/true);
             next_tok = sample_from_gpu(0, sp, rng, recent);
@@ -1511,6 +1612,17 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
             if (is_stop(next_tok) || !on_token(next_tok)) break;
         } else {
             // Phase 3: BIA-TP MTP with Exact Leviathan Probabilistic Rejection Sampling + Async Catch-up!
+            const auto cycle_now = Clock::now();
+            if (sp.mtp_adaptive) {
+                // A cycle ends when the next one starts: the verify step is synchronous, and the
+                // catch-up runs while the host samples and launches the next drafts.
+                if (cycle_depth > 0) {
+                    depth_policy.end_cycle(cycle_depth, cycle_tokens,
+                                           std::chrono::duration<double, std::milli>(cycle_now - cycle_t0).count());
+                }
+                mtp_d = depth_policy.begin_cycle(mtp_d, cycle_depth > 0 ? cycle_depth : mtp_d);
+            }
+            cycle_t0 = cycle_now;
             const bool probabilistic = (sp.temperature > 0.0f);
             std::array<int32_t, 4> verify_toks{};
             verify_toks[0] = next_tok;
@@ -1523,11 +1635,14 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
             for (int d = 0; d < mtp_d; ++d) {
                 StepParams msp{};
                 msp.pos_start   = mtp_pos_ + d;
+                pos_hint_       = msp.pos_start;
                 msp.ar_seq_base = ar_seq_base_;
                 ar_seq_base_   += 8u;
                 msp.tokens[0]   = cur_mtp_tok;
 
-                for (int dev = 0; dev < 2; ++dev) {
+                // GPU 1 first, see forward_batch.
+                for (int k = 0; k < 2; ++k) {
+                    const int dev = 1 - k;
                     HIP_CHECK(hipSetDevice(dev));
                     auto & rt = rt_[dev];
                     if (d > 0) {
@@ -1665,6 +1780,9 @@ std::vector<int32_t> Engine::generate(const std::vector<int32_t> & prompt_tokens
             st.mtp_steps++;
             st.mtp_drafted  += mtp_d;
             st.mtp_accepted += n_acc;
+            st.mtp_depth_hist[mtp_d]++;
+            cycle_depth  = mtp_d;
+            cycle_tokens = n_acc + 1;
 
             // Rollback trunk pos, cur_slot, and token_history to exact accepted count
             pos_      = pre_pos + 1 + n_acc;

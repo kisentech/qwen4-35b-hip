@@ -22,7 +22,8 @@ struct SamplingParams {
     float    repetition_penalty = 1.0f;
     float    presence_penalty   = 0.0f;
     int32_t  max_tokens         = 256;
-    int32_t  mtp_depth          = 0;    // 0 = off, 1..3 = GPU MTP speculative decoding
+    int32_t  mtp_depth          = 0;    // 0 = off, 1..3 = GPU MTP speculative decoding (maximum draft depth)
+    bool     mtp_adaptive       = true; // pick the draft depth per cycle from recent acceptance, up to mtp_depth
     uint64_t seed               = 0;    // 0 = random_device
 };
 
@@ -33,6 +34,7 @@ struct GenStats {
     int32_t mtp_steps      = 0;
     int32_t mtp_drafted    = 0;
     int32_t mtp_accepted   = 0;
+    int32_t mtp_depth_hist[4] = {};   // MTP cycles run at each draft depth (index 1..3)
     double  prefill_ms     = 0.0;
     double  decode_ms      = 0.0;
 };
@@ -51,6 +53,8 @@ struct GpuRuntime {
 
     StepParams * d_params = nullptr;
     int32_t *    d_tokens = nullptr; // [kMaxBatch]
+    int32_t *    d_arrival = nullptr; // [1], holds 0: arrival counter of the prefill SSM conv kernel
+    LmReduceScratch * d_lm_scratch = nullptr; // [4], zeroed once: scratch of the argmax / top-k passes
 
     // BIA-TP local shard sizes
     int32_t ssm_k_local   = 0;
@@ -209,6 +213,10 @@ private:
     const ModelWeights * weights_    = nullptr;
     int32_t              max_ctx_    = 131072;
     bool                 use_graphs_ = true;
+
+    // Start position of the step being enqueued, or -1 when it is not known (graph capture).
+    // Only sizes the indexer scoring grid; never affects results.
+    int32_t              pos_hint_   = -1;
 
     std::array<GpuRuntime, 2> rt_;
 
