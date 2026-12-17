@@ -24,6 +24,7 @@ struct SamplingParams {
     int32_t  max_tokens         = 256;
     int32_t  mtp_depth          = 0;    // 0 = off, 1..3 = GPU MTP speculative decoding (maximum draft depth)
     bool     mtp_adaptive       = true; // pick the draft depth per cycle from recent acceptance, up to mtp_depth
+    bool     cache_prompt       = true; // restore/save prefix cache checkpoints across requests
     uint64_t seed               = 0;    // 0 = random_device
 };
 
@@ -48,12 +49,19 @@ struct StateCheckpoint {
 };
 
 struct GpuRuntime {
-    int         device_id = 0;
-    hipStream_t stream    = nullptr;
+    int         device_id   = 0;
+    hipStream_t stream      = nullptr;
+    hipStream_t copy_stream = nullptr;
+    hipEvent_t  ar_pack_ev  = nullptr;
+    hipEvent_t  ar_tx_ev[4] = {};
+    uint8_t *   ar_local_pack = nullptr; // [4, kArPackSlotBytes] contiguous local VRAM Q8/Q4 pack staging for SDMA Tx
 
     StepParams * d_params = nullptr;
     int32_t *    d_tokens = nullptr; // [kMaxBatch]
-    int32_t *    d_arrival = nullptr; // [1], holds 0: arrival counter of the prefill SSM conv kernel
+    int32_t *    d_arrival        = nullptr; // [1], holds 0: arrival counter of the prefill SSM conv kernel
+    int32_t *    d_router_arrival = nullptr; // [4], holds 0: arrival counters of the fused router GEMV+top8 kernel
+    int32_t *    d_gdn_arrival    = nullptr; // [32], holds 0: arrival counters of the 4part GDN decode kernel
+    uint32_t *   d_ar_local_flag  = nullptr; // [1], monotonic local-VRAM flag for 4-block AR+HC+RMSNorm
     LmReduceScratch * d_lm_scratch = nullptr; // [4], zeroed once: scratch of the argmax / top-k passes
 
     // BIA-TP local shard sizes
@@ -62,8 +70,9 @@ struct GpuRuntime {
     int32_t ssm_conv_dim  = 0;
     int32_t attn_q_local  = 0;
     int32_t attn_kv_local = 0;
-    int32_t exp_ffn_local = 0;
-    int32_t vocab_local   = 0;
+    int32_t exp_ffn_local   = 0;
+    int32_t shexp_ffn_local = 0;
+    int32_t vocab_local     = 0;
     int32_t vocab_offset  = 0;
 
     // KV & QSA caches for all 10 trunk full-attn layers (each GPU holds its local KV head)
@@ -101,10 +110,11 @@ struct GpuRuntime {
     float *    ple_gated      = nullptr; // [B, 8192]
     float *    ple_normed     = nullptr; // [B, 8192]
 
-    float * hc_xn      = nullptr; // [B, 8192]
-    void *  hc_xn_q8   = nullptr; // [B, 8192/32] block_q8_1
-    float * hc_lo_inj  = nullptr; // [B, 260]
-    void *  hc_lo_q8   = nullptr; // [B, 256/32] block_q8_1
+    float * hc_xn          = nullptr; // [B, 8192]
+    void *  hc_xn_q8       = nullptr; // [B, 8192/32] block_q8_1
+    float * hc_lo_inj      = nullptr; // [B, 260]
+    float * hc_lo_partials = nullptr; // [4, 8, 260] deterministic split-K partials for batch <= 4
+    void *  hc_lo_q8       = nullptr; // [B, 256/32] block_q8_1
     float * hc_gate    = nullptr; // [B, 8192]
     float * cur        = nullptr; // [B, 2048]
     void *  cur_q8     = nullptr; // [B, 2048/32] block_q8_1
@@ -115,6 +125,13 @@ struct GpuRuntime {
     float * ssm_beta     = nullptr; // [B, ssm_v_local]
     float * ssm_out      = nullptr; // [B, ssm_v_local * 128]
     void *  ssm_out_q8   = nullptr; // [B, ssm_v_local * 128 / 32]
+    // Chunked GDN prefill scratch (batch >= 16, C=16): ~10.4 MiB on GPU 0, ~6.2 MiB on GPU 1
+    __half * gdn_w_f16   = nullptr; // [ssm_v_local, B, 128]
+    __half * gdn_u_f16   = nullptr; // [ssm_v_local, B, 128]
+    __half * gdn_k_f16   = nullptr; // [ssm_v_local, B, 128] (decayed K for state update)
+    __half * gdn_q_f16   = nullptr; // [ssm_v_local, B, 128] (exp(g_cum)-scaled Q)
+    __half * gdn_m_f16   = nullptr; // [ssm_v_local, B/16, 16, 16]
+    float *  gdn_gc_last = nullptr; // [ssm_v_local, B/16] exp(g_cum[tc-1]) per chunk
 
     float * attn_qkv    = nullptr; // [B, 4608]
     float * attn_q      = nullptr; // [B, attn_q_local * 256]
@@ -140,9 +157,10 @@ struct GpuRuntime {
     void *    moe_hidden_q8     = nullptr; // [B, 8, exp_ffn_local / 32]
     __half *  moe_down_slots    = nullptr; // [B, 8, 2048] (16 MiB, zero atomicAdd)
 
-    float * shexp_gate_up = nullptr; // [B, 1024] (GPU 0 only)
-    void *  shexp_h_q8    = nullptr; // [B, 512 / 32] (GPU 0 only)
-    float * shexp_out     = nullptr; // [B, 2048] (GPU 0 only)
+    float * shexp_gate_up = nullptr; // [B, 2 * shexp_ffn_local]
+    void *  shexp_h_q8    = nullptr; // [B, shexp_ffn_local / 32]
+    float * shexp_out     = nullptr; // [B, 2048]
+    float * shexp_gate    = nullptr; // [B] sigmoid(dot(cur, shexp_gate_w))
 
     __half * partial_f16 = nullptr; // [B, 2048] local partial output before AR+HC combine
 
@@ -165,7 +183,7 @@ public:
     Engine(const Engine &) = delete;
     Engine & operator=(const Engine &) = delete;
 
-    bool init(const ModelWeights & weights, int32_t max_ctx = 131072, bool use_graphs = true);
+    bool init(const ModelWeights & weights, int32_t max_ctx = 131072, bool use_graphs = true, bool use_ar_q4 = false);
     void destroy();
 
     void reset();
@@ -192,8 +210,10 @@ public:
 
 private:
     void run_hc_mix(int dev, const DeviceTensor & w_norm, const WTileMatrix & w_down_inj,
-                    const WTileMatrix & w_up, int32_t batch, bool has_inject, float * res_hc_in);
-    void run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t seq_off_base, bool is_mtp_block = false);
+                    const WTileMatrix & w_up, int32_t batch, bool has_inject, float * res_hc_in,
+                    bool skip_rmsnorm = false);
+    void run_layer(int dev, const LayerWeights & lw, int32_t batch, uint32_t seq_off_base, bool is_mtp_block = false,
+                   bool skip_attn_rmsnorm = false, const float * next_attn_hc_norm_w = nullptr);
     void run_trunk_dev(int dev, int32_t batch, bool use_params_tokens, bool compute_logits_all);
     void run_mtp_step_dev(int dev, int32_t batch, bool use_params_tokens, bool compute_logits);
 
@@ -213,6 +233,7 @@ private:
     const ModelWeights * weights_    = nullptr;
     int32_t              max_ctx_    = 131072;
     bool                 use_graphs_ = true;
+    bool                 use_ar_q4_  = false;
 
     // Start position of the step being enqueued, or -1 when it is not known (graph capture).
     // Only sizes the indexer scoring grid; never affects results.
@@ -225,9 +246,10 @@ private:
     static constexpr size_t kArRingElems = 4ull * 1024ull * ModelConfig::kHiddenSize;
     std::array<__half *, 2>   ar_buf_f16_{};
     std::array<uint32_t *, 2> ar_flag_{};
-    __half *                  bcast_buf_f16_ = nullptr;
-    uint32_t *                bcast_flag_    = nullptr;
-    uint32_t                  ar_seq_base_   = 1;
+    __half *                  bcast_buf_f16_   = nullptr;
+    uint32_t *                bcast_flag_      = nullptr;
+    uint32_t                  ar_seq_base_     = 1;
+    uint32_t                  cur_ar_seq_base_ = 0;
 
     // Pinned host staging buffers
     uint16_t *                      h_ple_emb_bf16_ = nullptr; // [kMaxBatch * 2048]

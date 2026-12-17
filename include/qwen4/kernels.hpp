@@ -43,20 +43,46 @@ void launch_wtile_matmul(const WTileMatrix & w, const void * x_q8_1,
                          float * y_f32, __half * y_f16,
                          int32_t batch, hipStream_t stream);
 
+// Deterministic Split-K GEMV for skinny high-K matrices (batch <= 4):
+// Writes [batch, split_k, rows] partials (zero atomicAdd, no zero-init kernel).
+void launch_wtile_matmul_splitk_partials(const WTileMatrix & w, const void * x_q8_1,
+                                         float * partials, int32_t split_k,
+                                         int32_t batch, hipStream_t stream);
+
+// Fused HC low-rank reduction (split_k partials) + SiLU + q8_1 quantize (in LDS) + w_up GEMV (batch <= 4).
+// When has_inject is true, block 0 also writes the 4 reduced injection floats [256..259] to hc_lo_inj.
+void launch_wtile_hc_up_from_partials(const WTileMatrix & w_up,
+                                      const float * partials,
+                                      float * hc_lo_inj,
+                                      float * y_gate,
+                                      int32_t src_stride,
+                                      bool has_inject,
+                                      float inv_hc,
+                                      int32_t split_k,
+                                      int32_t batch,
+                                      hipStream_t stream);
+
 // Fused MoE Gate+Up (WTileQ5 or WTileQ6) + SwiGLU + block_q8_1 quantize -> hidden_q8_1 [batch, 8, exp_ffn/32].
+// Optionally folds the shared expert as k_slot=8 -> shexp_hidden_q8 [batch, shexp_ffn/32] in the same launch.
 void launch_wtile_moe_gate_up_swiglu(const WTileMatrix & w_gate_up_exps,
                                      const void * x_q8_1,
                                      const int32_t * top_ids,
                                      void * hidden_q8_1,
-                                     int32_t batch, hipStream_t stream);
+                                     int32_t batch, hipStream_t stream,
+                                     const WTileMatrix * w_shexp_gate_up = nullptr,
+                                     void * shexp_hidden_q8 = nullptr);
 
 // Fused MoE Down (WTileQ6) across 8 active experts in registers (zero atomicAdd) -> f32 or f16 partial.
+// Optionally folds the shared expert down-projection (weighted by shexp_gate[t]) into the same launch.
 void launch_wtile_moe_down_accum(const WTileMatrix & w_down_exps,
                                  const void * hidden_q8_1,
                                  const int32_t * top_ids,
                                  const float * top_weights,
                                  float * out_f32, __half * out_f16,
-                                 int32_t batch, hipStream_t stream);
+                                 int32_t batch, hipStream_t stream,
+                                 const WTileMatrix * w_shexp_down = nullptr,
+                                 const void * shexp_hidden_q8 = nullptr,
+                                 const float * shexp_gate = nullptr);
 
 // Expert-Grouped INT8 WMMA MoE for prefill (batch >= 16, zero atomicAdd):
 // Groups (token, k_slot) by expert_id -> <=16-token WMMA tiles -> Gate+Up+SwiGLU+q8_1 -> Down -> 8-slot sum.
@@ -96,7 +122,7 @@ void launch_bcast_recv_to_hc_f16(float * dst_res_hc, float * dst_embd, const __h
                                  const uint32_t * flag, const StepParams * d_params, uint32_t seq_off,
                                  int32_t n_embd, int32_t batch, hipStream_t stream);
 
-// Fused Coherent Dual-GPU AllReduce (FP16) + Hyper-Connection Combine:
+// Fused Coherent Dual-GPU AllReduce (FP16) + Hyper-Connection Combine (+ optional next HC RMSNorm+q8_1 for batch<=4):
 //   bo = local_f16 + remote_f16
 //   res_hc[c, i] += bo[i] * (2 * sigmoid(inv_hc * lo_inject[hc_lr + c]))
 void launch_ar_hc_combine_f16(float * res_hc,
@@ -109,7 +135,32 @@ void launch_ar_hc_combine_f16(float * res_hc,
                               const StepParams * d_params,
                               uint32_t seq_off,
                               int32_t n_embd, int32_t hc, int32_t inj_stride, int32_t inj_offset,
-                              float inv_hc, int32_t batch, hipStream_t stream);
+                              float inv_hc, int32_t batch, hipStream_t stream,
+                              uint32_t * local_flag = nullptr,
+                              const float * next_hc_norm_w = nullptr,
+                              float * next_hc_xn = nullptr,
+                              void * next_hc_xn_q8 = nullptr,
+                              float rms_eps = 1e-6f);
+
+// Full-duplex SDMA prefill AllReduce (batch > 4):
+// Packs Q8 blocks into contiguous local VRAM, pushes Tx via SDMA on copy_stream, and overlaps
+// Rx + hc_combine on the compute stream as soon as peer sets flag_peer.
+void launch_ar_hc_combine_f16_sdma(float * res_hc,
+                                   const __half * local_f16,
+                                   uint8_t * local_pack_ring,
+                                   __half * self_mapped_f16,
+                                   const __half * peer_mapped_f16,
+                                   uint32_t * flag_self,
+                                   const uint32_t * flag_peer,
+                                   const float * lo_inject,
+                                   const StepParams * d_params,
+                                   uint32_t cur_ar_seq_base,
+                                   uint32_t seq_off,
+                                   int32_t n_embd, int32_t hc, int32_t inj_stride, int32_t inj_offset,
+                                   float inv_hc, int32_t batch,
+                                   hipStream_t stream, hipStream_t copy_stream,
+                                   hipEvent_t pack_ev, hipEvent_t tx_ev[4],
+                                   bool use_q4 = false);
 
 // Hyper-Connection pre-mix kernels
 void launch_hc_grouped_rmsnorm_q8_1(const float * res_hc, const float * w_norm,
@@ -139,12 +190,16 @@ void launch_ple_conv1d_silu_add_slots(const float * normed, const __half * conv_
                                       int32_t hc_dim, const StepParams * d_params,
                                       int32_t batch, hipStream_t stream);
 
-// MoE Router (F32 GEMV + Softmax + Top-8) & Shared Expert
+// MoE Router (F32 GEMV + Softmax + Top-8) & Shared Expert gate scalar.
+// When arrival != nullptr and batch <= 4, runs as a single merged launch.
 void launch_moe_router_top8(const float * router_w, const float * cur,
                             float * router_logits,
                             int32_t * top_ids, float * top_weights,
                             int32_t n_embd, int32_t n_experts,
-                            int32_t batch, hipStream_t stream);
+                            int32_t batch, hipStream_t stream,
+                            const float * shexp_gate_w = nullptr,
+                            float * shexp_gate_out = nullptr,
+                            int32_t * arrival = nullptr);
 
 void launch_shexp_swiglu_q8_1(const float * gate_up, void * out_q8_1,
                               int32_t ffn_dim, int32_t batch, hipStream_t stream);
@@ -175,6 +230,15 @@ void launch_ssm_pre_gdn_slots(const float * qkvz_ba, int32_t total_stride,
                               float * conv_out, float * gate_out, float * beta_out,
                               const StepParams * d_params, int32_t batch, hipStream_t stream);
 
+struct GdnChunkScratch {
+    __half * w_f16   = nullptr;
+    __half * u_f16   = nullptr;
+    __half * k_f16   = nullptr;
+    __half * q_f16   = nullptr;
+    __half * m_f16   = nullptr;
+    float *  gc_last = nullptr;
+};
+
 void launch_gdn_decode_qwen4_slots(const float * conv_out,
                                    const float * qkvz_ba, int32_t total_stride, int32_t z_offset,
                                    const float * gate, const float * beta,
@@ -183,7 +247,9 @@ void launch_gdn_decode_qwen4_slots(const float * conv_out,
                                    float * out,
                                    int32_t k_local, int32_t v_local,
                                    const StepParams * d_params,
-                                   int32_t batch, float eps, hipStream_t stream);
+                                   int32_t batch, float eps, hipStream_t stream,
+                                   int32_t * gdn_arrival = nullptr,
+                                   const GdnChunkScratch * chunk_scratch = nullptr);
 
 // Full Attention + QSA Indexer (with Ring-16 raw indexer cache saving 352 MiB VRAM!)
 constexpr int32_t kFlashDecodeSplits = 32;

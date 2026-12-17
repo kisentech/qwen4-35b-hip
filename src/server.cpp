@@ -899,6 +899,9 @@ int run_http_server(Engine & engine, const Tokenizer & tokenizer, const ServerCo
         sp.seed               = static_cast<uint64_t>(d_seed);
         sp.mtp_depth          = cfg.mtp_depth;
         sp.mtp_adaptive       = cfg.mtp_adaptive;
+        if (const Json * v = req.find("cache_prompt"); v && v->is_bool()) {
+            sp.cache_prompt = v->as_bool();
+        }
         sp.max_tokens  = has_max_tok
                              ? std::clamp<int32_t>(static_cast<int32_t>(d_max_tok), 1, avail_ctx)
                              : avail_ctx;

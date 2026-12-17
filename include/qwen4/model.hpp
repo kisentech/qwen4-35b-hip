@@ -23,10 +23,11 @@ struct DeviceTensor {
 struct LayerWeights {
     int32_t layer_idx    = -1;
     int32_t device_id    = -1;
-    bool    is_full_attn   = false;
-    bool    is_ple         = false;
-    bool    has_shexp      = false;
-    bool    has_routed_moe = true;  // false on GPU 0 when routed MoE is offloaded to GPU 1 mapped host RAM
+    bool    is_full_attn    = false;
+    bool    is_ple          = false;
+    bool    has_shexp       = false;
+    int32_t shexp_ffn_local = 0;
+    bool    has_routed_moe  = true;  // false on GPU 0 when routed MoE is offloaded to GPU 1 mapped host RAM
     bool    moe_on_host    = false; // true when routed MoE experts live in pinned mapped host RAM
 
     // Replicated Hyper-Connections (zero cross-GPU AR)

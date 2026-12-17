@@ -11,8 +11,8 @@
 ## アーキテクチャ概要（なぜ約 2 倍速いのか）
 
 - **RDNA3/4 Wave32 専用の 16×32 重みタイル再パック（`include/qwen4/wtile.hpp`）**: GGUF の `Q8_0` / `Q6_K` / `Q5_K` 重みを Wave32 レーン配置に合わせた `16×32` タイル（`WTileQ8` / `WTileQ6` / `WTileQ5`）へ再パックし、K 方向の完全コアレス読み込みと逆量子化オーバーヘッド削減を実現。
-- **帯域比に応じた非対称テンソル並列 BIA-TP（`include/qwen4/config.hpp`）**: レイヤー分割で片方の GPU が待機するのを避け、SSM ヘッド（`10:6`）・語彙行（`158976:89344`）・MoE Expert FFN を 2 枚の GPU の帯域比に応じて分割し並列実行。
-- **コヒーレントマップドホストメモリによる AllReduce / Broadcast**: `hipHostMallocMapped | hipHostMallocCoherent` のリングバッファと軽量フラグにより、異種 RDNA3/4 + PCIe Gen3 x4 環境でも PCIe P2P / RCCL に依存しない低遅延同期を実装。
+- **帯域比に応じた非対称テンソル並列 BIA-TP（`include/qwen4/config.hpp`）**: レイヤー分割で片方の GPU が待機するのを避け、SSM ヘッド（`10:6`）・語彙行（`158976:89344`）・Shared/Routed MoE Expert FFN を 2 枚の GPU の帯域比に応じて分割し並列実行。
+- **全二重 SDMA AllReduce とコヒーレントホスト Broadcast**: AllReduce にはダブルバッファ全二重 SDMA（`hipMemcpyPeerAsync`）、Broadcast にはコヒーレントマップドホストメモリ（`hipHostMallocMapped | hipHostMallocCoherent`）を用い、異種 RDNA3/4 + PCIe Gen3 x4 環境でも PCIe P2P / RCCL に依存しない低遅延同期を実装。
 - **静的デュアル GPU HIP Graph と 4 スロット MTP ロールバック**: デコード・MTP ドラフト・キャッチアップの各経路を静的デュアル GPU HIP Graph 化してホスト起動オーバーヘッドを削減し、4 スロットの状態リングで投機デコード（MTP）の検証・ロールバックを高速化。
 
 ---
@@ -43,9 +43,9 @@
 
 **qwen4-35b-hip**:
 ```sh
-# UD-Q5_K_XL（全層 VRAM 常駐）
+# UD-Q5_K_XL（全層 VRAM 常駐、動的 MTP 最大 3 がデフォルト）
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --ctx 131072 --mtp 2 --host 127.0.0.1 --port 8080
+  --ctx 131072 --host 127.0.0.1 --port 8080
 
 # UD-Q6_K_XL（RAM MoE オフロード）
 ./build/qwen4-35b-hip --serve models/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
@@ -85,25 +85,27 @@ HSA_ENABLE_SDMA=1 GPU_PINNED_MIN_XFER_SIZE=1048576 GGML_CUDA_DISABLE_GRAPHS=1 \
 ```
 
 
-### 測定結果（`n=5`, 平均 ± 標準偏差）
+### 測定結果（`qwen4-35b-hip` Tier 2: `n=2`, `llama.cpp` ベースライン: `n=5`, 平均 ± 標準偏差）
 
 
 | Quant | Engine | pp 5.5K (t/s) | pp 37K (t/s) | 短文 tg (t/s) | 37K tg (t/s) | キャッシュ復元 (ms) | Peak VRAM (GiB) | 最小空き VRAM (7800 / 9060) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **UD-Q5_K_XL** | `llama.cpp` | 2026.9 ± 190.5 | 2031.2 ± 19.6 | 60.18 ± 0.57 | 53.38 ± 1.17 | 564.7 ± 3.2 | 31.71 | 192 / 9 MiB |
-| **UD-Q5_K_XL** | **`qwen4-35b-hip` (`host=0`)** | 1963.0 ± 0.9 | 1868.2 ± 1.6 | **123.65 ± 1.82** (**2.05×**) | **110.46 ± 1.35** (**2.07×**) | **232.0 ± 0.5** (**2.43×**) | **31.03** | **294 / 599 MiB** |
+| **UD-Q5_K_XL** | **`qwen4-35b-hip` (`host=0`)** | **2513.8 ± 4.1** (**1.24×**) | **2372.1 ± 3.8** (**1.17×**) | **137.41 ± 4.15** (**2.28×**) | **124.60 ± 3.58** (**2.33×**) | **193.2 ± 0.2** (**2.92×**) | **31.11** | **316 / 498 MiB** |
 | **UD-Q6_K_XL** | `llama.cpp` (5層RAM+MoEキャッシュ) | 1159.5 ± 70.5 | 1084.0 ± 1.9 | 58.65 ± 0.84 | 50.64 ± 0.60 | 690.7 ± 4.4 | 31.51 | 196 / 211 MiB |
-| **UD-Q6_K_XL** | **`qwen4-35b-hip` (`host=4`)** | **1554.2 ± 1.1** (**1.34×**) | **1503.1 ± 5.6** (**1.39×**) | **88.00 ± 0.77** (**1.50×**) | **79.91 ± 1.07** (**1.58×**) | **296.5 ± 3.8** (**2.33×**) | **30.76** | **497 / 676 MiB** |
+| **UD-Q6_K_XL** | **`qwen4-35b-hip` (`host=4`)** | **1884.6 ± 13.0** (**1.63×**) | **1794.2 ± 28.4** (**1.66×**) | **94.72 ± 0.16** (**1.61×**) | **89.03 ± 0.58** (**1.76×**) | **257.4 ± 0.4** (**2.68×**) | **30.84** | **517 / 573 MiB** |
 
-### タスク別・Verify ステップ速度の内訳（`n=5`, 平均 ± 標準偏差）
+> **UD-Q6_K_XL 全層 VRAM 常駐（`--host-moe-layers 0`, `--ctx 40960`, 最大 `73728`）**: `pp 5.5K = 2482.2 ± 7.4`、`pp 37K = 2353.8 ± 11.7`、`短文 tg = 133.03 ± 4.25`、`37K tg = 124.89 ± 1.39`、`キャッシュ復元 = 194.5 ± 2.3 ms`。
+
+### タスク別・Verify ステップ速度の内訳（平均 ± 標準偏差）
 
 | Quant | 項目 | `llama.cpp` | **`qwen4-35b-hip`** | 速度比 |
 | :--- | :--- | :---: | :---: | :---: |
-| **UD-Q5_K_XL** | 短文 `vsteps/s`（`prose / coding / fiction`） | 28.02 ± 0.04 (`55.0 / 75.9 / 49.6`) | **56.67 ± 0.08** (`113.6 / 154.7 / 102.6`) | **2.02×** |
-| **UD-Q5_K_XL** | 37K `vsteps/s`（`prose / coding / fiction`） | 24.40 ± 0.03 (`53.8 / 61.8 / 44.6`) | **52.52 ± 0.23** (`109.2 / 130.5 / 91.7`) | **2.15×** |
-| **UD-Q5_K_XL** | MTP オフ デコード（`MTP=0`, `B=1`） | 38.5 – 40.0 tok/s | **89.59 tok/s** (`11.16 ms/tok`) | **2.27×** |
-| **UD-Q6_K_XL** | 短文 `vsteps/s`（`prose / coding / fiction`） | 27.00 ± 0.16 (`54.2 / 72.4 / 49.4`) | **40.51 ± 0.02** (`82.3 / 108.8 / 72.9`) | **1.50×** |
-| **UD-Q6_K_XL** | 37K `vsteps/s`（`prose / coding / fiction`） | 23.42 ± 0.19 (`51.3 / 57.6 / 43.0`) | **38.18 ± 0.07** (`75.7 / 93.1 / 71.0`) | **1.63×** |
+| **UD-Q5_K_XL** | 短文 `vsteps/s`（`prose / coding / fiction` tg） | 28.02 ± 0.04 (`55.0 / 75.9 / 49.6`) | **64.88 ± 0.98** (`123.4 / 173.8 / 115.0`) | **2.32×** |
+| **UD-Q5_K_XL** | 37K `vsteps/s`（`prose / coding / fiction` tg） | 24.40 ± 0.03 (`53.8 / 61.8 / 44.6`) | **63.35 ± 4.63** (`113.9 / 144.4 / 115.6`) | **2.60×** |
+| **UD-Q5_K_XL** | MTP オフ デコード（`MTP=0`, `B=1`） | 38.5 – 40.0 tok/s | **105.76 tok/s** (`9.46 ms/tok`) | **2.68×** |
+| **UD-Q6_K_XL** | 短文 `vsteps/s`（`prose / coding / fiction` tg） | 27.00 ± 0.16 (`54.2 / 72.4 / 49.4`) | **48.69 ± 0.24** (`88.4 / 112.8 / 83.0`) | **1.80×** |
+| **UD-Q6_K_XL** | 37K `vsteps/s`（`prose / coding / fiction` tg） | 23.42 ± 0.19 (`51.3 / 57.6 / 43.0`) | **49.55 ± 0.12** (`88.7 / 97.4 / 81.0`) | **2.12×** |
 
 
 ---
@@ -136,11 +138,12 @@ cmake --build build -j $(nproc)
 
 # 3. OpenAI 互換 HTTP サーバー起動 (/health, /v1/models, /v1/chat/completions, /v1/completions)
 # デフォルトは --host 127.0.0.1（ローカルホスト限定）
-# UD-Q5_K_XL, 全層 VRAM 常駐
+# UD-Q5_K_XL, 全層 VRAM 常駐（動的 MTP 最大 3 がデフォルト）
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
-  --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2
+  --host 127.0.0.1 --port 8080 --ctx 131072
 
 # UD-Q6_K_XL, 131K コンテキスト維持・4層ホスト RAM MoE オフロード
+# （オフロード無しの全層 VRAM 常駐は --host-moe-layers 0 かつ --ctx 65536〜73728）
 ./build/qwen4-35b-hip --serve /path/to/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf \
   --host 127.0.0.1 --port 8080 --ctx 131072 --mtp 2 --host-moe-layers 4
 # 必要に応じて --api-key-file api.key を指定
@@ -162,9 +165,9 @@ python3 bench/compare_speed.py --label "qwen4-35b-hip v2" --reps 5 --base-url ht
 # 品質ベンチマーク（Greedy / 50K NIAH / Tool Call / Python コーディング20問・サブプロセス実行）
 python3 bench/compare_quality.py --label "qwen4-35b-hip v2" --base-url http://127.0.0.1:8080
 
-# 数値変更の検証。このエンジンは実行ごとにビット一致しません（Split-K GEMV の float アトミック）。
-# そのため greedy 応答を統計的に比較します。旧ビルド同士の不一致率がノイズフロアで、
-# 旧 vs 新はその範囲内に収まる必要があります。
+# 数値変更の検証。Tier 1 での float atomicAdd 廃止により、このエンジンは実行ごとに決定論的です
+# （greedy 自己一致 0/99 不一致）。old_a.json vs old_b.json で決定論を確認し、
+# old_a.json vs new_a.json で出力変化の有無を評価します。
 python3 bench/greedy_agreement.py collect --out old_a.json --base-url http://127.0.0.1:8080
 python3 bench/greedy_agreement.py collect --out old_b.json --base-url http://127.0.0.1:8080
 python3 bench/greedy_agreement.py collect --out new_a.json --base-url http://127.0.0.1:8080

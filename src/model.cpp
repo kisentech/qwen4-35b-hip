@@ -513,13 +513,16 @@ bool ModelWeights::load(const GgufFile & gguf, const SplitPlan & plan) {
         host_ab.is_host = true;
 
         auto process_block = [&](int il, LayerWeights & lw, bool upload) -> bool {
-            lw.layer_idx      = il;
-            lw.device_id      = d;
-            lw.is_full_attn   = ModelConfig::is_full_attn(il);
-            lw.is_ple         = ModelConfig::is_ple(il);
-            lw.has_shexp      = plan_.shexp_on_gpu0 ? (d == 0) : (d == 1);
-            lw.moe_on_host    = host_moe_mask[il];
-            lw.has_routed_moe = !lw.moe_on_host || (d == 1);
+            const int32_t shexp_start = plan_.shexp_ffn_offset(d);
+            const int32_t shexp_cnt   = plan_.shexp_ffn[d];
+            lw.layer_idx       = il;
+            lw.device_id       = d;
+            lw.is_full_attn    = ModelConfig::is_full_attn(il);
+            lw.is_ple          = ModelConfig::is_ple(il);
+            lw.shexp_ffn_local = shexp_cnt;
+            lw.has_shexp       = (shexp_cnt > 0);
+            lw.moe_on_host     = host_moe_mask[il];
+            lw.has_routed_moe  = !lw.moe_on_host || (d == 1);
 
             const std::string p = "blk." + std::to_string(il) + ".";
 
@@ -736,7 +739,7 @@ bool ModelWeights::load(const GgufFile & gguf, const SplitPlan & plan) {
                 }
             }
 
-            // Shared Expert (GPU 0 only -> zero extra AR!)
+            // Shared Expert (sharded across GPUs by plan_.shexp_ffn[d], zero extra AR!)
             if (lw.has_shexp) {
                 const auto * t_sgi = req_tensor(p + "ffn_gate_inp_shexp.weight");
                 const auto * t_sg  = req_tensor(p + "ffn_gate_shexp.weight");
@@ -746,16 +749,19 @@ bool ModelWeights::load(const GgufFile & gguf, const SplitPlan & plan) {
 
                 ab.upload_raw(gguf.tensor_data(*t_sgi), lw.ffn_gate_inp_shexp, t_sgi->type, 2048, 1);
                 if (!upload) {
-                    ab.reserve_wtile(t_sg->type, 1024, 2048, 1);
-                    ab.reserve_wtile(t_sd->type, 2048, 512, 1);
+                    ab.reserve_wtile(t_sg->type, shexp_cnt * 2, 2048, 1);
+                    ab.reserve_wtile(t_sd->type, 2048, shexp_cnt, 1);
                 } else {
-                    RepackSource sg{}, su{}, sd{};
-                    sg.data = gguf.tensor_data(*t_sg); sg.type = t_sg->type; sg.src_cols = 2048; sg.src_rows = 512;
-                    su.data = gguf.tensor_data(*t_su); su.type = t_su->type; su.src_cols = 2048; su.src_rows = 512;
-                    ab.upload_wtile_meta(repack_2d_to_wtile({ sg, su }), lw.ffn_gate_up_shexp);
-
-                    sd.data = gguf.tensor_data(*t_sd); sd.type = t_sd->type; sd.src_cols = 512; sd.src_rows = 2048;
-                    ab.upload_wtile_meta(repack_2d_to_wtile({ sd }), lw.ffn_down_shexp);
+                    ab.upload_wtile_meta(
+                        repack_moe_3d_to_wtile(gguf.tensor_data(*t_sg), gguf.tensor_data(*t_su), t_sg->type,
+                                               2048, ModelConfig::kSharedFFN, 1,
+                                               shexp_start, shexp_cnt, 0, 2048),
+                        lw.ffn_gate_up_shexp);
+                    ab.upload_wtile_meta(
+                        repack_moe_3d_to_wtile(gguf.tensor_data(*t_sd), nullptr, t_sd->type,
+                                               ModelConfig::kSharedFFN, 2048, 1,
+                                               0, 2048, shexp_start, shexp_cnt),
+                        lw.ffn_down_shexp);
                 }
             }
             return true;
@@ -852,14 +858,14 @@ bool ModelWeights::load(const GgufFile & gguf, const SplitPlan & plan) {
         size_t free_b = 0, tot_b = 0;
         HIP_CHECK(hipMemGetInfo(&free_b, &tot_b));
         std::fprintf(stderr, "ModelWeights[BIA-TP]: GPU %d arena=%.2f GiB (host=%.2f GiB, free=%.2f / %.2f GiB) | "
-                             "SSM=%dK/%dV Attn=%dQ/%dKV MoE=%d Vocab=%d Shexp=%s\n",
+                             "SSM=%dK/%dV Attn=%dQ/%dKV MoE=%d Vocab=%d Shexp=%d\n",
                      d,
                      static_cast<double>(gw.arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<double>(gw.host_arena_bytes) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0),
                      static_cast<double>(tot_b)  / (1024.0 * 1024.0 * 1024.0),
                      k_local, v_local, q_local, kv_local, exp_cnt, plan_.vocab_rows[d],
-                     (plan_.shexp_on_gpu0 ? (d == 0) : (d == 1)) ? "YES" : "NO");
+                     plan_.shexp_ffn[d]);
     }
 
     double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

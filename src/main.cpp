@@ -28,9 +28,11 @@ void print_usage(const char * prog) {
         "  %s --test-chat <model.gguf>\n"
         "  %s --test-wtile\n"
         "  %s <model.gguf> [--chat] [--no-think] [--prompt TEXT] [--gen N] [--temp F]\n"
-        "                  [--ctx N] [--exp-split N] [--host-moe-layers N] [--mtp N] [--mtp-fixed] [--ple PATH] [--no-graphs]\n"
-        "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N]\n"
-        "                  [--host-moe-layers N] [--mtp N] [--mtp-fixed] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n"
+        "                  [--ctx N] [--exp-split N] [--ssm-split N] [--vocab-split N] [--shexp-split N]\n"
+        "                  [--host-moe-layers N] [--mtp N] [--mtp-fixed] [--ar-q4] [--ple PATH] [--no-graphs]\n"
+        "  %s --serve <model.gguf> [--host ADDR] [--port N] [--ctx N] [--exp-split N] [--ssm-split N]\n"
+        "                  [--vocab-split N] [--shexp-split N] [--host-moe-layers N] [--mtp N] [--mtp-fixed]\n"
+        "                  [--ar-q4] [--ple PATH] [--api-key-file PATH] [--no-graphs]\n"
         "                  (default --host: 127.0.0.1)\n",
         prog, prog, prog, prog, prog, prog);
 }
@@ -71,6 +73,7 @@ int main(int argc, char ** argv) {
     bool        chat_mode    = false;
     bool        no_think     = false;
     bool        use_graphs   = true;
+    bool        use_ar_q4    = false;
     std::string model_path;
     std::string prompt       = "Hello! Tell me a short fact about GPUs.";
     int32_t     max_tokens   = 128;
@@ -79,6 +82,9 @@ int main(int argc, char ** argv) {
     int32_t     bench_pos    = 0;
     int32_t     bench_pp     = 0;
     int32_t     exp_split       = 256;
+    int32_t     ssm_split       = 10;
+    int32_t     vocab_split     = 158976;
+    int32_t     shexp_split     = 256;
     int32_t     host_moe_layers = 0;
     int32_t     mtp_depth       = 3;     // maximum draft depth; --mtp-fixed makes it the fixed depth
     bool        mtp_adaptive    = true;   // --mtp-fixed: always draft mtp_depth tokens
@@ -107,6 +113,8 @@ int main(int argc, char ** argv) {
             no_think = true;
         } else if (a == "--no-graphs") {
             use_graphs = false;
+        } else if (a == "--ar-q4") {
+            use_ar_q4 = true;
         } else if (a == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
         } else if (a == "--prompt-file" && i + 1 < argc) {
@@ -125,6 +133,12 @@ int main(int argc, char ** argv) {
             bench_pp = std::atoi(argv[++i]);
         } else if (a == "--exp-split" && i + 1 < argc) {
             exp_split = std::atoi(argv[++i]);
+        } else if (a == "--ssm-split" && i + 1 < argc) {
+            ssm_split = std::atoi(argv[++i]);
+        } else if (a == "--vocab-split" && i + 1 < argc) {
+            vocab_split = std::atoi(argv[++i]);
+        } else if (a == "--shexp-split" && i + 1 < argc) {
+            shexp_split = std::atoi(argv[++i]);
         } else if (a == "--host-moe-layers" && i + 1 < argc) {
             host_moe_layers = std::atoi(argv[++i]);
         } else if (a == "--split-layer" && i + 1 < argc) {
@@ -229,9 +243,32 @@ int main(int argc, char ** argv) {
         return run_chat_codec_self_test(tok) ? 0 : 1;
     }
 
+    if (exp_split < 32 || exp_split > ModelConfig::kExpertFFN - 32 || (exp_split % 32) != 0) {
+        std::fprintf(stderr, "Error: --exp-split must be a multiple of 32 in [32, %d]\n", ModelConfig::kExpertFFN - 32);
+        return 1;
+    }
+    if (ssm_split < 1 || ssm_split >= ModelConfig::kSsmNumKHeads) {
+        std::fprintf(stderr, "Error: --ssm-split must be in [1, %d]\n", ModelConfig::kSsmNumKHeads - 1);
+        return 1;
+    }
+    if (vocab_split < 16 || vocab_split > ModelConfig::kVocabSize - 16 || (vocab_split % 16) != 0) {
+        std::fprintf(stderr, "Error: --vocab-split must be a multiple of 16 in [16, %d]\n", ModelConfig::kVocabSize - 16);
+        return 1;
+    }
+    if (shexp_split < 0 || shexp_split > ModelConfig::kSharedFFN || (shexp_split % 32) != 0) {
+        std::fprintf(stderr, "Error: --shexp-split must be a multiple of 32 in [0, %d]\n", ModelConfig::kSharedFFN);
+        return 1;
+    }
+
     SplitPlan plan;
     plan.exp_ffn[0]      = exp_split;
     plan.exp_ffn[1]      = ModelConfig::kExpertFFN - exp_split;
+    plan.ssm_k_heads[0]  = ssm_split;
+    plan.ssm_k_heads[1]  = ModelConfig::kSsmNumKHeads - ssm_split;
+    plan.vocab_rows[0]   = vocab_split;
+    plan.vocab_rows[1]   = ModelConfig::kVocabSize - vocab_split;
+    plan.shexp_ffn[0]    = shexp_split;
+    plan.shexp_ffn[1]    = ModelConfig::kSharedFFN - shexp_split;
     plan.host_moe_layers = host_moe_layers;
     plan.load_mtp        = (mtp_depth > 0 || serve_mode);
 
@@ -245,7 +282,7 @@ int main(int argc, char ** argv) {
     }
 
     Engine engine;
-    if (!engine.init(weights, max_ctx, use_graphs)) {
+    if (!engine.init(weights, max_ctx, use_graphs, use_ar_q4)) {
         std::fprintf(stderr, "Failed to init engine\n");
         return 1;
     }
